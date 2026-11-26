@@ -1,0 +1,456 @@
+{
+  "roll": {
+    "code": "WL-028 SAMPLE",
+    "mill": "Aster Loom",
+    "fabric": "Printed cotton twill",
+    "color": "Juniper / Reed",
+    "length_mm": 920,
+    "width_mm": 680,
+    "notes": "Synthetic training roll with camera-style cloth, printed repeats and a photographed splice."
+  },
+  "photos": [
+    {
+      "file": "roll-a.png",
+      "label": "A · Roll head",
+      "origin_mm": 0,
+      "lane": "Face",
+      "capture": "overview",
+      "ruler": [
+        {
+          "first": [
+            100,
+            54
+          ],
+          "second": [
+            100,
+            254
+          ],
+          "length_mm": 200
+        }
+      ]
+    },
+    {
+      "file": "roll-b.png",
+      "label": "B · Splice approach",
+      "origin_mm": 350,
+      "lane": "Face",
+      "capture": "overview",
+      "ruler": [
+        {
+          "first": [
+            95,
+            58
+          ],
+          "second": [
+            95,
+            258
+          ],
+          "length_mm": 200
+        }
+      ]
+    },
+    {
+      "file": "twill.png",
+      "label": "C · Yarn under raking light",
+      "origin_mm": 110,
+      "lane": "Centre",
+      "capture": "detail",
+      "ruler": [
+        {
+          "first": [
+            88,
+            60
+          ],
+          "second": [
+            88,
+            260
+          ],
+          "length_mm": 20
+        }
+      ]
+    },
+    {
+      "file": "wear-before.png",
+      "label": "D · Swatch before rubbing",
+      "origin_mm": 130,
+      "lane": "Swatch",
+      "capture": "before",
+      "ruler": [
+        {
+          "first": [
+            48,
+            42
+          ],
+          "second": [
+            48,
+            242
+          ],
+          "length_mm": 20
+        }
+      ]
+    },
+    {
+      "file": "wear-after.png",
+      "label": "E · Swatch after rubbing",
+      "origin_mm": 130,
+      "lane": "Swatch",
+      "capture": "after",
+      "ruler": [
+        {
+          "first": [
+            48,
+            42
+          ],
+          "second": [
+            48,
+            242
+          ],
+          "length_mm": 20.4
+        }
+      ]
+    }
+  ],
+  "preset_by_tool": {
+    "density": {
+      "photo": 2,
+      "region": [
+        38,
+        39,
+        554,
+        215
+      ],
+      "min_period_px": 4,
+      "max_period_px": 16
+    },
+    "skew": {
+      "photo": 2,
+      "region": [
+        38,
+        39,
+        554,
+        490
+      ]
+    },
+    "width": {
+      "photo": 0,
+      "region": [
+        8,
+        30,
+        778,
+        540
+      ],
+      "minimum_mm": 670
+    },
+    "splice": {
+      "photo": 1,
+      "region": [
+        60,
+        319,
+        705,
+        429
+      ],
+      "target_px": 380
+    },
+    "anomaly": {
+      "photo": 0,
+      "region": [
+        193,
+        242,
+        400,
+        323
+      ],
+      "area_px": 14,
+      "contrast": 0.1
+    },
+    "pattern": {
+      "photo": 0,
+      "region": [
+        90,
+        35,
+        680,
+        530
+      ],
+      "min_period_px": 48,
+      "max_period_px": 105,
+      "bands": 5
+    },
+    "trace": {
+      "photo": 0,
+      "points": [
+        [
+          213,
+          284
+        ],
+        [
+          284,
+          281
+        ],
+        [
+          355,
+          277
+        ]
+      ]
+    },
+    "shade": {
+      "photo": 0,
+      "patches": [
+        {
+          "region": [
+            61,
+            78,
+            135,
+            122
+          ],
+          "label": "Outer face"
+        },
+        {
+          "region": [
+            203,
+            78,
+            281,
+            122
+          ],
+          "label": "Centre face"
+        },
+        {
+          "region": [
+            532,
+            82,
+            601,
+            126
+          ],
+          "label": "Inner face"
+        }
+      ]
+    },
+    "shade-groups": {
+      "photo": 0,
+      "patches": [
+        {
+          "region": [
+            61,
+            78,
+            135,
+            122
+          ],
+          "label": "Outer face"
+        },
+        {
+          "region": [
+            203,
+            78,
+            281,
+            122
+          ],
+          "label": "Centre face"
+        },
+        {
+          "region": [
+            532,
+            82,
+            601,
+            126
+          ],
+          "label": "Inner face"
+        }
+      ]
+    },
+    "registration": {
+      "photo": 0,
+      "second": 1,
+      "pairs": [
+        {
+          "first": [
+            174,
+            380
+          ],
+          "second": [
+            162,
+            30
+          ]
+        },
+        {
+          "first": [
+            410,
+            450
+          ],
+          "second": [
+            398,
+            100
+          ]
+        },
+        {
+          "first": [
+            621,
+            480
+          ],
+          "second": [
+            609,
+            130
+          ]
+        }
+      ],
+      "refine_px": 8
+    },
+    "abrasion": {
+      "photo": 3,
+      "second": 4,
+      "region": [
+        34,
+        34,
+        417,
+        286
+      ],
+      "second_region": [
+        34,
+        34,
+        417,
+        286
+      ],
+      "reference_region": [
+        9,
+        11,
+        82,
+        78
+      ],
+      "second_reference": [
+        9,
+        11,
+        82,
+        78
+      ]
+    },
+    "shrink": {
+      "photo": 3,
+      "second": 4,
+      "points": [
+        [
+          44,
+          31
+        ],
+        [
+          405,
+          31
+        ],
+        [
+          405,
+          278
+        ],
+        [
+          44,
+          278
+        ]
+      ],
+      "second_points": [
+        [
+          47,
+          34
+        ],
+        [
+          401,
+          34
+        ],
+        [
+          401,
+          273
+        ],
+        [
+          47,
+          273
+        ]
+      ]
+    },
+    "motif-match": {
+      "photo": 0,
+      "second": 1,
+      "region": [
+        83,
+        92,
+        470,
+        158
+      ],
+      "second_region": [
+        71,
+        60,
+        458,
+        355
+      ]
+    },
+    "surface": {
+      "photo": 2,
+      "region": [
+        55,
+        278,
+        704,
+        498
+      ]
+    },
+    "bow": {
+      "photo": 2,
+      "region": [
+        86,
+        191,
+        735,
+        267
+      ],
+      "left_point": [
+        105,
+        246
+      ],
+      "right_point": [
+        720,
+        248
+      ],
+      "search_px": 35
+    },
+    "lighting": {
+      "photo": 2,
+      "region": [
+        576,
+        34,
+        745,
+        137
+      ]
+    },
+    "rectify": {
+      "photo": 0,
+      "points": [
+        [
+          130,
+          113
+        ],
+        [
+          675,
+          101
+        ],
+        [
+          698,
+          390
+        ],
+        [
+          153,
+          413
+        ]
+      ],
+      "width_px": 600
+    },
+    "profile": {
+      "photo": 0,
+      "points": [
+        [
+          265,
+          104
+        ],
+        [
+          273,
+          204
+        ],
+        [
+          276,
+          347
+        ]
+      ],
+      "half_width_px": 4
+    }
+  }
+}

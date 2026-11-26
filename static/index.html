@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#152f27">
+  <title>WeftLedger · Textile photo inspection</title>
+  <link rel="stylesheet" href="/static/workbench.css">
+</head>
+<body>
+  <header class="topbar">
+    <a href="/" class="brand" aria-label="WeftLedger home">
+      <span class="woven" aria-hidden="true"><i></i><i></i><i></i><b></b><b></b><b></b></span>
+      <span>WeftLedger<small>Textile inspection</small></span>
+    </a>
+    <nav id="primaryNav" aria-label="Workbench" hidden>
+      <button type="button" data-tab="lab">Photo lab</button>
+      <button type="button" data-tab="defects">Defects</button>
+      <button type="button" data-tab="cuts">Cut room</button>
+      <button type="button" data-tab="atlas">Roll atlas</button>
+      <button type="button" data-tab="proof">Paper proofs</button>
+    </nav>
+    <div class="head-actions">
+      <span id="readySignal" class="ready-signal" title="Local storage online" hidden><span></span> Local workspace</span>
+      <button id="newRoll" class="button top-button" type="button">+ New roll</button>
+    </div>
+  </header>
+
+  <section class="landing" id="landing" hidden>
+    <div class="welcome">
+      <p class="kicker">Roll intake</p>
+      <h1>Follow the fabric<br>back to its photo.</h1>
+      <p>Measure cloth, review defects, and keep a photo record beside every cut.</p>
+      <div class="welcome-actions">
+        <button id="startDemo" class="button primary" type="button">Load synthetic sample</button>
+        <button id="landingNew" class="button secondary" type="button">Enter a roll</button>
+      </div>
+    </div>
+    <figure class="landing-image"><img src="/demo/roll-a.png" alt="Synthetic green printed twill"><figcaption>Printed twill · synthetic training specimen</figcaption></figure>
+  </section>
+
+  <main id="workspace" hidden>
+    <section class="roll-banner" aria-label="Current roll">
+      <div>
+        <div class="roll-switch">
+          <label for="rollPicker" class="kicker">Roll register</label>
+          <select id="rollPicker" aria-label="Select roll"></select>
+          <button id="editRoll" class="button quiet compact" type="button">Roll details</button>
+        </div>
+        <div class="roll-heading"><h1 id="rollTitle"></h1><span class="roll-code" id="rollCode"></span></div>
+        <p id="rollSubtitle"></p>
+      </div>
+      <div class="roll-stats" id="rollStats"></div>
+    </section>
+
+    <section id="lab" class="tab-content lab" hidden>
+      <aside class="photo-sidebar">
+        <div class="sidebar-head">
+          <div><p class="kicker">Source material</p><h2>Roll photos <span id="photoCount"></span></h2></div>
+          <button id="addPhoto" class="button square" type="button" aria-label="Import photo" title="Import photo">+</button>
+        </div>
+        <div id="photoList" class="photo-list"></div>
+        <button id="demoAgain" class="button quiet" type="button">Open sample roll</button>
+      </aside>
+      <section class="photo-area">
+        <header class="photo-head">
+          <div><p class="kicker" id="photoTag">Original photograph</p><h2 id="photoName">Choose a photograph</h2></div>
+          <button id="photoDetails" class="button quiet compact" type="button">Photo details</button>
+        </header>
+        <div class="viewer" id="viewer">
+          <div class="viewer-bar">
+            <div class="viewer-controls" aria-label="Photo tools">
+              <button id="toggleOverlay" class="viewer-button active" type="button">Overlays</button>
+              <button id="resetDraw" class="viewer-button" type="button">Clear marks</button>
+              <button id="fitView" class="viewer-button" type="button">Fit</button>
+            </div>
+            <span id="coord" class="coordinate" aria-live="off"></span>
+          </div>
+          <div id="canvasWrap" class="canvas-wrap">
+            <canvas id="photoCanvas" aria-label="Original photograph. Draw a selection or click a point based on the current tool."></canvas>
+            <p id="emptyImage" class="empty-image">Import a photograph to begin inspection.</p>
+          </div>
+          <div class="viewer-bottom">
+            <span id="viewerFoot">Original pixels</span>
+            <span id="scaleStatus">No ruler saved</span>
+          </div>
+        </div>
+        <div id="chartBox"></div>
+        <section id="savedBox" class="saved-box">
+          <div class="section-heading"><h3>Saved inspections</h3><span id="savedCount"></span></div>
+          <div id="savedReadings"></div>
+        </section>
+      </section>
+      <aside class="tool-panel">
+        <div class="tool-title"><p class="kicker">Inspection tools</p><h2>Measure &amp; mark</h2></div>
+        <div id="toolCategories" class="tool-categories" aria-label="Tool category"></div>
+        <label class="input-group select-tool">Tool <select id="toolPicker" aria-label="Select inspection tool"></select></label>
+        <div id="toolForm"></div>
+        <section id="resultBox" class="result-box" aria-live="polite"></section>
+      </aside>
+    </section>
+
+    <section id="defects" class="tab-content operational" hidden></section>
+    <section id="cuts" class="tab-content operational" hidden></section>
+    <section id="atlas" class="tab-content operational" hidden></section>
+    <section id="proof" class="tab-content operational" hidden></section>
+  </main>
+
+  <footer class="page-footer"><span>WeftLedger</span><span>Photo evidence in original coordinates</span></footer>
+  <div id="notice" class="notice" role="status" hidden></div>
+  <dialog id="dialog" class="modal"><div id="dialogContent"></div></dialog>
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
