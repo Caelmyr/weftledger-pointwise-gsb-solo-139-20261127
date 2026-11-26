@@ -111,6 +111,30 @@ CREATE TABLE IF NOT EXISTS proofs (
     created INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS proofs_by_roll ON proofs(roll_id, created);
+CREATE TABLE IF NOT EXISTS cut_sets (
+    id TEXT PRIMARY KEY,
+    roll_id TEXT NOT NULL REFERENCES rolls(id) ON DELETE CASCADE,
+    label TEXT NOT NULL,
+    tolerance_mm REAL NOT NULL DEFAULT 0,
+    strategy TEXT NOT NULL DEFAULT 'seam',
+    base_start_mm REAL NOT NULL,
+    plan TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'adopted' CHECK(state IN ('adopted','issued','void')),
+    created INTEGER NOT NULL,
+    updated INTEGER NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS cut_sets_by_roll ON cut_sets(roll_id, created);
+CREATE TABLE IF NOT EXISTS cut_set_members (
+    set_id TEXT NOT NULL REFERENCES cut_sets(id) ON DELETE CASCADE,
+    ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    seam_order INTEGER NOT NULL CHECK(seam_order BETWEEN 0 AND 3),
+    start_mm REAL NOT NULL,
+    end_mm REAL NOT NULL,
+    PRIMARY KEY(set_id, ticket_id),
+    UNIQUE(ticket_id)
+);
+CREATE INDEX IF NOT EXISTS cut_set_members_order ON cut_set_members(set_id, seam_order);
 """
 
 

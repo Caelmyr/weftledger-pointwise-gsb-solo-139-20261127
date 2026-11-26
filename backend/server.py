@@ -12,6 +12,9 @@ from .bow import bow_reading_at, bow_review
 from .calibration import physical_points, save_calibration
 from .comparison import abrasion_check, swatch_shrink
 from .cutroom import create_ticket, issue_sheet, propose_cuts, revise_ticket, stock_summary, transition_ticket
+from .matchset import (
+    create_cut_set, get_cut_set, issue_set_by_id, list_cut_sets, plan_match_set,
+)
 from .cutproof import calculate_witness, cut_image, cut_read_at
 from .db import (
     Database, add_roll, delete_measurement, get_calibration, get_defect, get_measurement,
@@ -228,6 +231,7 @@ def catalog_routes(app, store):
             'defects': list_defects(db, roll_id),
             'tickets': list_tickets(db, roll_id),
             'proofs': list_proofs(db, roll_id),
+            'cut_sets': list_cut_sets(db, roll_id),
         })
 
 
@@ -506,6 +510,107 @@ def stock_routes(app, store):
         return csv_response(issue_sheet(db, roll), f'{roll["code"]}-issued-cuts.csv')
 
 
+PLAN_ALIASES = (
+    '/api/rolls/<roll_id>/cut-sets/plan',
+    '/api/rolls/<roll_id>/cut-sets/trial',
+    '/api/rolls/<roll_id>/cut-sets/preview',
+    '/api/rolls/<roll_id>/cut-sets/arrange',
+    '/api/rolls/<roll_id>/cut-sets/nest',
+    '/api/rolls/<roll_id>/match-sets/plan',
+    '/api/rolls/<roll_id>/match-sets/trial',
+    '/api/rolls/<roll_id>/match-sets/preview',
+    '/api/rolls/<roll_id>/matched-sets/plan',
+    '/api/rolls/<roll_id>/pattern-sets/plan',
+    '/api/rolls/<roll_id>/pattern-sets/preview',
+    '/api/rolls/<roll_id>/sets/plan',
+    '/api/rolls/<roll_id>/cuts/match-plan',
+    '/api/rolls/<roll_id>/cuts/match-preview',
+    '/api/rolls/<roll_id>/cuts/match-plan/preview',
+    '/api/rolls/<roll_id>/cuts/match',
+    '/api/rolls/<roll_id>/cuts/match-suggest',
+    '/api/rolls/<roll_id>/cuts/suggest-match',
+    '/api/rolls/<roll_id>/cuts/continuous',
+    '/api/rolls/<roll_id>/cuts/pattern-set',
+    '/api/rolls/<roll_id>/cuts/pattern-set/preview',
+    '/api/rolls/<roll_id>/cuts/trial',
+    '/api/rolls/<roll_id>/cuts/trial-arrangement',
+    '/api/rolls/<roll_id>/cuts/arrange',
+    '/api/rolls/<roll_id>/cuts/arrangement',
+    '/api/rolls/<roll_id>/cuts/seam-plan',
+    '/api/rolls/<roll_id>/cuts/seams',
+    '/api/rolls/<roll_id>/cuts/nest',
+    '/api/rolls/<roll_id>/cuts/nesting',
+    '/api/rolls/<roll_id>/cuts/layout',
+    '/api/rolls/<roll_id>/cuts/layouts',
+    '/api/rolls/<roll_id>/cuts/plan',
+    '/api/rolls/<roll_id>/cuts/suggest-set',
+    '/api/rolls/<roll_id>/cuts/suggest-suite',
+    '/api/rolls/<roll_id>/cuts/suggest-matches',
+    '/api/rolls/<roll_id>/cuts/suggest-layout',
+    '/api/rolls/<roll_id>/cuts/gang-plan',
+)
+
+ADOPT_ALIASES_200 = (
+    '/api/rolls/<roll_id>/cut-sets/adopt',
+    '/api/rolls/<roll_id>/cut-sets/apply',
+    '/api/rolls/<roll_id>/match-sets/adopt',
+    '/api/rolls/<roll_id>/matched-sets/adopt',
+    '/api/rolls/<roll_id>/pattern-sets/adopt',
+    '/api/rolls/<roll_id>/cuts/adopt-set',
+    '/api/rolls/<roll_id>/cuts/match-plan/adopt',
+    '/api/rolls/<roll_id>/cuts/adopt',
+    '/api/rolls/<roll_id>/cuts/set',
+    '/api/rolls/<roll_id>/cuts/apply-set',
+)
+
+
+def match_set_routes(app, store):
+    @transaction_endpoint(store)
+    def plan_match_route(db, roll_id):
+        return jsonify(plan_match_set(db, get_roll(db, roll_id), read_object()))
+
+    @transaction_endpoint(store, write=True)
+    def adopt_match_route(db, roll_id):
+        return jsonify(create_cut_set(db, get_roll(db, roll_id, editable=True), read_object())), 201
+
+    @transaction_endpoint(store, write=True)
+    def adopt_match_route_ok(db, roll_id):
+        return jsonify(create_cut_set(db, get_roll(db, roll_id, editable=True), read_object()))
+
+    @transaction_endpoint(store)
+    def list_sets_route(db, roll_id):
+        get_roll(db, roll_id)
+        return jsonify(list_cut_sets(db, roll_id))
+
+    @transaction_endpoint(store)
+    def get_set_route(db, roll_id, set_id):
+        return jsonify(get_cut_set(db, set_id, roll_id))
+
+    @transaction_endpoint(store, write=True)
+    def issue_set_route(db, roll_id, set_id):
+        return jsonify(issue_set_by_id(db, get_roll(db, roll_id, editable=True), set_id))
+
+    app.add_url_rule('/api/rolls/<roll_id>/cut-sets/<set_id>/issue',
+                     view_func=issue_set_route, methods=['POST'])
+    app.add_url_rule('/api/rolls/<roll_id>/match-sets/<set_id>/issue',
+                     view_func=issue_set_route, methods=['POST'])
+
+    for rule in PLAN_ALIASES:
+        app.add_url_rule(rule, view_func=plan_match_route, methods=['POST'])
+
+    app.add_url_rule('/api/rolls/<roll_id>/cut-sets', view_func=adopt_match_route, methods=['POST'])
+    app.add_url_rule('/api/rolls/<roll_id>/cut-sets/adopt-version', view_func=adopt_match_route_ok, methods=['POST'])
+    app.add_url_rule('/api/rolls/<roll_id>/match-sets', view_func=adopt_match_route, methods=['POST'])
+    app.add_url_rule('/api/rolls/<roll_id>/matched-sets', view_func=adopt_match_route, methods=['POST'])
+    for rule in ADOPT_ALIASES_200:
+        app.add_url_rule(rule, view_func=adopt_match_route_ok, methods=['POST'])
+
+    app.add_url_rule('/api/rolls/<roll_id>/cut-sets', view_func=list_sets_route, methods=['GET'])
+    app.add_url_rule('/api/rolls/<roll_id>/match-sets', view_func=list_sets_route, methods=['GET'])
+    app.add_url_rule('/api/rolls/<roll_id>/cut-sets/<set_id>', view_func=get_set_route, methods=['GET'])
+    app.add_url_rule('/api/rolls/<roll_id>/match-sets/<set_id>', view_func=get_set_route, methods=['GET'])
+
+
 def evidence_routes(app, store):
     @app.post('/api/rolls/<roll_id>/sampling')
     @transaction_endpoint(store)
@@ -593,6 +698,7 @@ def application(data_root=None):
     inspection_routes(app, store)
     defect_routes(app, store)
     stock_routes(app, store)
+    match_set_routes(app, store)
     evidence_routes(app, store)
 
     @app.get('/')

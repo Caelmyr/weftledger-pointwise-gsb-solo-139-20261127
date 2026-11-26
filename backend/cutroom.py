@@ -157,6 +157,13 @@ def revise_ticket(db, roll, ticket_id, request):
                        pattern_id=?,revision=revision+1,updated=? WHERE id=?''',
         (label, note, demand, margin, start, end, pattern_id, now(), ticket_id),
     )
+    # Geometry or pattern edits invalidate any adopted match-set version that
+    # stored actual pick positions for this draft ticket.
+    db.execute(
+        '''DELETE FROM cut_sets WHERE state='adopted' AND id IN (
+               SELECT set_id FROM cut_set_members WHERE ticket_id=?)''',
+        (ticket_id,),
+    )
     log_event(db, roll['id'], ticket_id, 'cut-updated', {'range_mm': [start, end], 'label': label})
     return get_ticket(db, ticket_id, roll['id'])
 
@@ -174,6 +181,12 @@ def transition_ticket(db, roll, ticket_id, request):
     allowed, target = permitted[action]
     if ticket['state'] not in allowed:
         raise ClientError(f'This {ticket["state"]} cut cannot be changed to {target}.', 409)
+    if action == 'issue':
+        # A ticket adopted into a continuous pattern set issues the whole set
+        # atomically at the adopted pick positions; ordinary tickets stay solo.
+        from .matchset import issue_set, membership_for_ticket
+        if membership_for_ticket(db, ticket['id']) is not None:
+            return issue_set(db, roll, ticket, request)
     motif = issue_validation(db, roll, ticket) if target in RESERVED else None
     db.execute(
         'UPDATE tickets SET state=?,revision=revision+1,updated=? WHERE id=?',
@@ -308,3 +321,27 @@ def safe_csv(value):
     if isinstance(value, str) and value.lstrip().startswith(('+', '-', '=', '@')):
         return "'" + value
     return value
+
+
+# Lazy re-exports of the continuous pattern-set entry points so importing
+# matchset first cannot create an import cycle.
+_LAZY_MATCHSET = {
+    'plan_match_set', 'create_cut_set', 'get_cut_set', 'issue_set', 'list_cut_sets',
+    'plan_matches', 'suggest_match_set', 'plan_seam_set', 'arrange_match_set',
+    'adopt_match_set', 'issue_match_set',
+}
+
+
+def __getattr__(name):
+    if name in _LAZY_MATCHSET:
+        from . import matchset
+        target = {
+            'plan_matches': matchset.plan_match_set,
+            'suggest_match_set': matchset.plan_match_set,
+            'plan_seam_set': matchset.plan_match_set,
+            'arrange_match_set': matchset.plan_match_set,
+            'adopt_match_set': matchset.create_cut_set,
+            'issue_match_set': matchset.issue_set,
+        }.get(name)
+        return target or getattr(matchset, name)
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
