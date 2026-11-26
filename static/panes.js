@@ -20,7 +20,14 @@ function readMap(actionsOut) {
 }
 
 export function connectPanes(app) {
-  const view = {defectFilter:'all', atlasTab:'coverage', atlasLane:'', atlasData:null, stock:null, activeProof:null};
+  const view = {
+    defectFilter: 'all', atlasTab: 'coverage', atlasLane: '', atlasData: null, stock: null,
+    activeProof: null,
+    warp: {
+      policy: 'longest-mark', merge_gap_mm: 2, max_unseen_gap_mm: 150,
+      preview: null, plan: null, revision: 0,
+    },
+  };
 
   function defects() {
     const host = el('defects');
@@ -37,6 +44,8 @@ export function connectPanes(app) {
         badge(defect.state), button('Inspect','check-' + defect.id),
       ]), 'No defects in this view.')}</article>
       <div class="stack">
+        <article class="work-card" id="warpMergeCard"><h3>Broken-warp cross-photo merge</h3>
+          <div id="warpMergeBody" class="mini-text">Loading merge workbench…</div></article>
         <article class="work-card"><h3>Defect states</h3>${metricCards({
           'Marked':app.data.defects.filter((item)=>item.state==='new').length,
           'Confirmed':app.data.defects.filter((item)=>item.state==='confirmed').length,
@@ -65,6 +74,155 @@ export function connectPanes(app) {
       if (action === 'mark') { app.open('lab'); app.lab.selectTool('defect'); }
       if (action.startsWith('check-')) return defectDialog(action.slice(6));
     });
+    renderWarpCard().then(() => {
+      const membership = warpMemberBadges();
+      host.querySelectorAll('table tbody tr').forEach((row) => {
+        const inspect = row.querySelector('[data-action^="check-"]');
+        if (!inspect) return;
+        const id = inspect.dataset.action.slice(6);
+        const member = membership[id];
+        if (member) {
+          const cell = row.children[3];
+          cell.innerHTML += `<br><span class="pill warp-pill ${member.role === 'representative' ? 'chosen' : ''}">${member.role === 'representative' ? '★ ' : ''}${esc(member.label)}</span>`;
+        }
+      });
+    });
+  }
+
+  function warpMemberBadges() {
+    const map = {};
+    for (const group of view.warp.plan?.groups || []) {
+      for (const member of group.members) {
+        map[member.defect_id] = {groupId: group.id, label: group.label, role: member.role};
+      }
+    }
+    return map;
+  }
+
+  async function renderWarpCard() {
+    const host = el('warpMergeBody');
+    if (!host) return;
+    const warpDefects = app.data.defects.filter((item) =>
+      item.state === 'confirmed' && item.category === 'missing-thread');
+    if (!warpDefects.length) {
+      host.innerHTML = '<p class="mini-text">No confirmed missing-thread (broken warp) marks yet. '
+        + 'Mark and confirm broken warps from the photo lab, then merge the physical threads here.</p>';
+      view.warp.plan = null;
+      return;
+    }
+    try {
+      view.warp.plan = await api(app.path('/warp-merge'));
+      view.warp.revision = view.warp.plan.plan_revision;
+    } catch (error) {
+      host.innerHTML = `<p class="mini-text">${esc(error.message)}</p>`;
+      return;
+    }
+    const warp = view.warp;
+    host.innerHTML = `
+      <p class="mini-hint">Only confirmed missing-thread marks participate. Cross-photo joins require the same
+        thread photographed on the aligned original pixels of both photos; unphotographed gaps are never counted.</p>
+      <form id="warpForm">${fields([
+        select('policy','Retention policy',warp.policy,[
+          ['longest-mark','Prefer the longest photographed trace'],
+          ['mutual-evidence','Prefer traces clear in both photos'],
+        ],{full:true}),
+        number('merge_gap_mm','Same-photo join gap (mm)',warp.merge_gap_mm,{min:0,max:50,step:'any'}),
+        number('max_unseen_gap_mm','Max. unphotographed bridge (mm)',warp.max_unseen_gap_mm,{min:0,max:5000,step:'any'}),
+      ])}
+      <div class="actions after">${button('Preview merge','warp-preview','primary compact')}
+        ${button('Adopt plan','warp-adopt','secondary compact')}</div></form>
+      <div id="warpPreview"></div>
+      <div id="warpAdopted"></div>`;
+    el('warpForm').oninput = () => Object.assign(warp, collect(el('warpForm')));
+    actions(host, (action) => {
+      if (action === 'warp-preview') return runWarpPreview(false);
+      if (action === 'warp-adopt') return runWarpPreview(true);
+      if (action.startsWith('warp-evidence-')) return openWarpEvidence(action.slice(14));
+      if (action.startsWith('warp-jump-')) {
+        const defectId = action.slice(10);
+        const defect = app.data.defects.find((row) => row.id === defectId);
+        if (defect) { closeModal(); app.open('lab'); app.lab.jump(defect.photo_id, defect.rect); }
+      }
+    });
+    renderAdoptedGroups();
+  }
+
+  async function runWarpPreview(adopt) {
+    const warp = view.warp;
+    const payload = {
+      policy: warp.policy, merge_gap_mm: warp.merge_gap_mm,
+      max_unseen_gap_mm: warp.max_unseen_gap_mm,
+    };
+    const target = el('warpPreview');
+    if (adopt) {
+      // Re-read the current server revision so a plan changed elsewhere is caught.
+      payload.revision = warp.plan ? warp.plan.plan_revision : warp.revision;
+    }
+    const result = await api(app.path(adopt ? '/warp-merge' : '/warp-merge/preview'), 'POST', payload);
+    if (!adopt) {
+      warp.preview = result;
+      target.innerHTML = warpPreviewHtml(result);
+    } else {
+      warp.revision = result.revision;
+      await app.refresh();
+      notice(`Adopted ${result.group_count} broken-warp group${result.group_count === 1 ? '' : 's'} under the ${result.policy === 'longest-mark' ? 'longest-trace' : 'mutual-evidence'} policy.`);
+      return;
+    }
+  }
+
+  function warpPreviewHtml(result) {
+    const groupRows = result.groups.map((group) => {
+      const members = group.members.map((member) =>
+        `<span class="warp-chip ${member.role === 'representative' ? 'chosen' : ''}" title="${esc(member.photo_label)}">
+          ${member.role === 'representative' ? '★ ' : ''}${esc(member.label)} · ${show(member.mark_length_mm)} mm
+          ${member.mutual_evidence ? '· dual' : ''}</span>`).join(' ');
+      const rejected = group.evidence.filter((item) => !item.accepted).length;
+      return `<tr><td><strong>${esc(group.label)}</strong><br><span class="mini-text">${esc(group.basis)}</span></td>
+        <td>${group.member_count}<br><span class="mini-text">${members}</span></td>
+        <td>${show(group.observed_length_mm)} mm<br><span class="mini-text">${group.unseen_gap_mm ? show(group.unseen_gap_mm) + ' mm unseen (not counted)' : 'continuous photos'}</span></td>
+        <td>${badge(group.severity)}${rejected ? `<br><span class="mini-text">${rejected} join(s) refused</span>` : ''}</td></tr>`;
+    });
+    const rejectRows = result.rejected_joins.map((item) =>
+      `<tr><td>${esc(item.defects.join(', '))}</td><td>${esc(item.photos.join(', '))}</td>
+       <td>${esc(item.reason)}<br><span class="mini-text">dark ${item.reading.dark_line_supported ? '✓' : '✗'} ·
+       weave ${item.reading.weave_supported ? '✓' : '✗'}</span></td></tr>`);
+    return `<p class="status-line">${result.metrics['Physical warp groups']} physical groups from
+        ${result.metrics['Confirmed missing-thread marks']} marks · ${result.metrics['Standalone marks']} standalone ·
+        ${result.metrics['Rejected cross-photo joins']} refused joins</p>
+      ${table(['Physical warp','Member marks','Photographed length (non-overlap)','Severity'], groupRows,
+        'Every confirmed mark stays standalone; no cross-photo thread evidence passed.')}
+      ${rejectRows.length ? `<details><summary>Refused cross-photo joins (${rejectRows.length})</summary>
+        ${table(['Defects','Photos','Why it cannot connect'], rejectRows)}</details>` : ''}`;
+  }
+
+  function renderAdoptedGroups() {
+    const host = el('warpAdopted');
+    if (!host) return;
+    const groups = view.warp.plan?.groups || [];
+    if (!groups.length) { host.innerHTML = ''; return; }
+    host.innerHTML = `<div class="section-heading"><h4>Adopted groups (v${view.warp.revision})</h4></div>` +
+      table(['Group','Policy','Members','Observed mm','Evidence'], groups.map((group) => [
+        `<strong>${esc(group.label)}</strong>`,
+        esc(group.policy === 'longest-mark' ? 'longest trace' : 'mutual evidence'),
+        group.member_count,
+        show(group.observed_length_mm),
+        button('View chosen trace', 'warp-evidence-' + group.id, 'quiet compact'),
+      ]), 'No adopted groups yet.');
+  }
+
+  function openWarpEvidence(groupId) {
+    const group = view.warp.plan.groups.find((item) => item.id === groupId);
+    if (!group) return;
+    const memberButtons = group.members.map((member) =>
+      button(`Open ${member.photo_label}`, 'warp-jump-' + member.defect_id, 'quiet compact')).join(' ');
+    modal(group.label, `
+      <p class="status-line">${esc(group.basis)} · policy ${esc(group.policy)} · ${group.member_count} marks ·
+        ${show(group.observed_length_mm)} mm photographed (non-overlap)</p>
+      <img class="fit-image" alt="Aligned evidence with the selected warp trace highlighted"
+        src="${app.path(`/warp-merge/${groupId}/evidence.png`)}">
+      <p class="mini-hint">The yellow box is the physical trace selected by the
+        ${group.policy === 'longest-mark' ? 'longest-trace' : 'mutual-evidence'} policy; other member traces are coloured.</p>
+      <div class="actions after">${memberButtons}</div>`);
   }
 
   function defectDialog(id) {
@@ -363,13 +521,20 @@ export function connectPanes(app) {
     const form = el('grading');
     form.onsubmit = act(async () => {
       const report = await api(app.path('/quality'),'POST',collect(form));
+      const warpGroups = report.results.flatMap((result) =>
+        (result.defects.warp_groups || []).map((group) => ({...group, code: result.roll.code})));
       el('gradingResult').innerHTML = `${metricCards({'Rolls':report.summary.roll_count,'Observed area (m²)':report.summary.observed_area_m2,
         'Credited points':report.summary.credited_points,'Points / 100 m²':report.summary.combined_points_per_100_m2})}
       ${table(['Roll','Coverage','Defects','Width','Disposition'],report.results.map((result)=>[
         esc(result.roll.code),`${show(result.coverage.percent)}%`,show(result.defects.credited_points),
         show(result.width.minimum_mm),badge(result.disposition.state) +
           `<br><span class="mini-text">${esc([...result.disposition.failed_rules,...result.disposition.review_items].join(' '))}</span>`,
-      ]))}`;
+      ]))}
+      ${warpGroups.length ? `<div class="section-heading"><h4>Merged broken warps (one score each)</h4></div>${table(
+        ['Roll','Group','Policy','Members','Photographed mm','Band points'], warpGroups.map((group)=>[
+          esc(group.code),esc(group.label),esc(group.policy === 'longest-mark' ? 'longest trace' : 'mutual evidence'),
+          group.member_count,show(group.observed_length_mm),group.points,
+        ]))}` : '<p class="mini-text">No adopted broken-warp groups in this lot. Unmerged missing-thread marks are graded individually.</p>'}`;
     });
     actions(form,async () => {
       const file = await api(app.path('/quality.csv'),'POST',collect(form),'blob');

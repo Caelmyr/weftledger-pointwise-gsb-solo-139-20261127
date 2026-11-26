@@ -6,12 +6,14 @@ import math
 
 from .atlas import coverage_blocks, source_spans
 from .cutroom import safe_csv
-from .db import get_calibration, get_measurement, get_roll, list_defects, list_measurements
+from .db import active_warp_member_map, get_calibration, get_measurement, get_roll, list_defects, list_measurements, list_warp_groups
 from .values import ClientError, bounded_integer, bounded_number, choice, item_list, quantize, required_text
+from .warpmerge import WARP_CATEGORY
 
 
-def defect_rating(record, policy):
-    dimension = float(record['roll_end'] - record['roll_start'])
+def defect_rating(record, policy, dimension=None):
+    if dimension is None:
+        dimension = float(record['roll_end'] - record['roll_start'])
     if record['category'] in ('hole', 'tear'):
         points = 2 if dimension <= policy['hole_small_mm'] else 4
     elif dimension <= policy['small_defect_mm']:
@@ -71,10 +73,24 @@ def grade_defects(db, roll, policy, coverage):
     bin_size = policy['band_mm']
     band_cap = policy['band_cap']
     photo_support = set(coverage['sources'])
+    warp_member_map = active_warp_member_map(db, roll['id'])
+    warp_groups = {group['id']: group for group in list_warp_groups(db, roll['id'])}
     rows, outside = [], []
     bins = {}
     counts = Counter()
+    grouped_defects = set(warp_member_map)
+
+    def add_row(row, band):
+        if row['photo_id'] not in photo_support:
+            outside.append(row)
+            return
+        rows.append(row)
+        counts[row['severity']] += 1
+        bins.setdefault(band, []).append(row)
+
     for defect in marked:
+        if defect['id'] in grouped_defects:
+            continue
         band = min(
             math.ceil(roll['length_mm'] / bin_size) - 1,
             math.floor((defect['roll_start'] + defect['roll_end']) / (2 * bin_size)),
@@ -83,14 +99,52 @@ def grade_defects(db, roll, policy, coverage):
             'id': defect['id'], 'photo_id': defect['photo_id'],
             'label': defect['label'], 'severity': defect['severity'],
             'category': defect['category'], 'position_mm': [defect['roll_start'], defect['roll_end']],
-            'points': defect_rating(defect, policy), 'band': band + 1,
+            'points': defect_rating(defect, policy), 'band': band + 1, 'warp_group': None,
         }
-        if defect['photo_id'] not in photo_support:
-            outside.append(row)
-            continue
-        rows.append(row)
-        counts[defect['severity']] += 1
-        bins.setdefault(band, []).append(row)
+        add_row(row, band)
+
+    warp_rows = []
+    defect_by_id = {row['id']: row for row in marked}
+    severity_rank = {'minor': 0, 'major': 1, 'critical': 2}
+    for group in warp_groups.values():
+        member_records = []
+        for member in group['members']:
+            defect = defect_by_id.get(member['defect_id'])
+            if defect is not None:
+                member_records.append((member, defect))
+        member_photos = {defect['photo_id'] for _, defect in member_records}
+        representative_member = next(
+            member for member, _ in member_records if member['defect_id'] == group['representative_defect']
+        )
+        representative_defect = defect_by_id[representative_member['defect_id']]
+        # One physical broken warp is scored a single time on the union of the
+        # trace lengths actually photographed; unphotographed gaps add nothing.
+        observed_length = float(group['observed_length_mm'])
+        severity = max((defect['severity'] for _, defect in member_records),
+                       key=lambda value: severity_rank[value])
+        synthetic = {'severity': severity, 'category': WARP_CATEGORY}
+        points = defect_rating(synthetic, policy, dimension=observed_length)
+        band = min(
+            math.ceil(roll['length_mm'] / bin_size) - 1,
+            math.floor((group['observed_start'] + group['observed_end']) / (2 * bin_size)),
+        )
+        row = {
+            'id': group['id'], 'roll_id': roll['id'],
+            'photo_id': representative_defect['photo_id'],
+            'label': group['label'], 'severity': severity,
+            'category': WARP_CATEGORY,
+            'position_mm': [group['observed_start'], group['observed_end']],
+            'points': points, 'band': band + 1, 'warp_group': group['id'],
+            'observed_length_mm': group['observed_length_mm'],
+            'member_count': group['member_count'],
+            'member_defects': [member['defect_id'] for member, _ in member_records],
+            'in_scope_photos': sorted(member_photos & photo_support),
+            'policy': group['policy'],
+        }
+        warp_rows.append(row)
+        if member_photos & photo_support:
+            add_row(row, band)
+
     band_data = []
     for band, relevant in sorted(bins.items()):
         raw_points = sum(member['points'] for member in relevant)
@@ -108,6 +162,7 @@ def grade_defects(db, roll, policy, coverage):
         'counts': dict(counts),
         'included': rows,
         'outside_scope': outside,
+        'warp_groups': warp_rows,
         'bands': band_data,
     }
 
@@ -243,6 +298,20 @@ def quality_csv(report):
             result['defects']['credited_points'], result['points_per_100_m2'], result['width']['minimum_mm'],
             result['disposition']['state'], ' '.join(actions),
         ])
+    warp_groups = [group for result in report['results'] for group in result['defects']['warp_groups']]
+    if warp_groups:
+        writer.writerow([])
+        writer.writerow(['Merged broken-warp groups (each physical warp scored once)'])
+        writer.writerow(['Roll', 'Group', 'Policy', 'Members', 'Observed non-overlap mm',
+                         'Position mm', 'Points', 'Member defect IDs'])
+        roll_codes = {result['roll']['id']: result['roll']['code'] for result in report['results']}
+        for group in warp_groups:
+            writer.writerow([
+                safe_csv(roll_codes.get(group.get('roll_id'), '')), safe_csv(group['label']),
+                group['policy'], group['member_count'], group['observed_length_mm'],
+                f'{group["position_mm"][0]:g}-{group["position_mm"][1]:g}',
+                group['points'], ';'.join(group['member_defects']),
+            ])
     writer.writerow([])
     for key, item in report['policy'].items():
         writer.writerow([key, item])

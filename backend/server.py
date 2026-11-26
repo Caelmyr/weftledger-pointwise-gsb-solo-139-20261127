@@ -16,8 +16,8 @@ from .cutproof import calculate_witness, cut_image, cut_read_at
 from .db import (
     Database, add_roll, delete_measurement, get_calibration, get_defect, get_measurement,
     get_photo, get_proof, get_roll, history_since, list_defects, list_measurements,
-    list_photos, list_proofs, list_tickets, roll_listing, set_roll_archived, update_roll,
-    save_measurement,
+    list_photos, list_proofs, list_tickets, list_warp_groups, roll_listing, set_roll_archived,
+    update_roll, save_measurement,
 )
 from .defects import anomaly_scan, defect_crop, defect_state, nearby_defects, register_defect
 from .edges import usable_width
@@ -39,6 +39,7 @@ from .splice import splice_check
 from .surface import surface_map, surface_scan
 from .values import ClientError, bounded_integer, bounded_number, mapping, required_text
 from .weave import skew_map, weave_density
+from .warpmerge import adopt_groups, current_plan_revision, evidence_figure, merge_preview
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -451,6 +452,42 @@ def defect_routes(app, store):
         data = read_object()
         photo = get_photo(db, required_text(data.get('photo_id'), 'Photograph ID', 40), roll_id)
         return jsonify(nearby_defects(db, roll, photo, data, get_calibration(db, photo['id'])))
+
+    @app.post('/api/rolls/<roll_id>/warp-merge/preview')
+    def warp_merge_preview(roll_id):
+        data = read_object()
+        with store.transaction() as db:
+            roll = get_roll(db, roll_id)
+            result = merge_preview(db, roll, store, data)
+            result['plan_revision'] = current_plan_revision(db, roll_id)
+        return jsonify(result)
+
+    @app.post('/api/rolls/<roll_id>/warp-merge')
+    def warp_merge_adopt(roll_id):
+        data = read_object()
+        with store.transaction(write=True) as db:
+            roll = get_roll(db, roll_id, editable=True)
+            result = adopt_groups(db, roll, store, data)
+        return jsonify(result), 201
+
+    @app.get('/api/rolls/<roll_id>/warp-merge/<group_id>/evidence.png')
+    @transaction_endpoint(store)
+    def warp_merge_evidence(db, roll_id, group_id):
+        roll = get_roll(db, roll_id)
+        group = next((item for item in list_warp_groups(db, roll_id) if item['id'] == group_id), None)
+        if group is None:
+            raise ClientError('Could not find this warp group.', 404)
+        picture = evidence_figure(store, db, roll, group)
+        return download_bytes(image_bytes(picture), 'image/png', 'warp-merge-evidence.png', inline=True)
+
+    @app.get('/api/rolls/<roll_id>/warp-merge')
+    @transaction_endpoint(store)
+    def warp_merge_list(db, roll_id):
+        get_roll(db, roll_id)
+        return jsonify({
+            'plan_revision': current_plan_revision(db, roll_id),
+            'groups': list_warp_groups(db, roll_id),
+        })
 
 
 def stock_routes(app, store):

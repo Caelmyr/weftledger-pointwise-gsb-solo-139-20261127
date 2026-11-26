@@ -111,6 +111,32 @@ CREATE TABLE IF NOT EXISTS proofs (
     created INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS proofs_by_roll ON proofs(roll_id, created);
+CREATE TABLE IF NOT EXISTS warp_groups (
+    id TEXT PRIMARY KEY,
+    roll_id TEXT NOT NULL REFERENCES rolls(id) ON DELETE CASCADE,
+    label TEXT NOT NULL,
+    policy TEXT NOT NULL CHECK(policy IN ('longest-mark','mutual-evidence')),
+    basis TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('active','superseded')),
+    member_count INTEGER NOT NULL,
+    observed_start REAL NOT NULL,
+    observed_end REAL NOT NULL,
+    observed_length_mm REAL NOT NULL,
+    representative_defect TEXT REFERENCES defects(id) ON DELETE SET NULL,
+    created INTEGER NOT NULL,
+    updated INTEGER NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS warp_groups_roll ON warp_groups(roll_id, state, created);
+CREATE TABLE IF NOT EXISTS warp_group_members (
+    group_id TEXT NOT NULL REFERENCES warp_groups(id) ON DELETE CASCADE,
+    defect_id TEXT NOT NULL REFERENCES defects(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK(role IN ('representative','supporting')),
+    observed_length_mm REAL NOT NULL,
+    mutual_evidence INTEGER NOT NULL CHECK(mutual_evidence IN (0,1)),
+    PRIMARY KEY (group_id, defect_id)
+);
+CREATE INDEX IF NOT EXISTS warp_members_defect ON warp_group_members(defect_id);
 """
 
 
@@ -446,3 +472,70 @@ def photo_dependencies(db, photo_id):
         'SELECT COUNT(*) FROM defects WHERE photo_id=?', (photo_id,)
     ).fetchone()[0]
     return {'proofs': proof_count, 'measurements': inspection_count, 'defects': defect_count}
+
+
+def get_warp_group(db, group_id, roll_id=None):
+    row = db.execute('SELECT * FROM warp_groups WHERE id=?', (group_id,)).fetchone()
+    if row is None or (roll_id is not None and row['roll_id'] != roll_id):
+        raise ClientError('Could not find this warp group.', 404)
+    return dict(row)
+
+def list_warp_groups(db, roll_id, active_only=True):
+    query = 'SELECT * FROM warp_groups WHERE roll_id=?'
+    if active_only:
+        query += " AND state='active'"
+    rows = db.execute(query + ' ORDER BY observed_start,id', (roll_id,)).fetchall()
+    groups = []
+    for row in rows:
+        group = dict(row)
+        members = db.execute(
+            'SELECT * FROM warp_group_members WHERE group_id=? ORDER BY role,defect_id',
+            (group['id'],),
+        ).fetchall()
+        group['members'] = [dict(item) for item in members]
+        groups.append(group)
+    return groups
+
+
+def active_warp_member_map(db, roll_id):
+    rows = db.execute(
+        '''SELECT m.defect_id,m.group_id,g.state
+           FROM warp_group_members m JOIN warp_groups g ON g.id=m.group_id
+           WHERE g.roll_id=? AND g.state='active' ''',
+        (roll_id,),
+    ).fetchall()
+    return {row['defect_id']: row['group_id'] for row in rows}
+
+
+def replace_warp_groups(db, roll_id, groups, stamp):
+    previous = db.execute(
+        'SELECT COALESCE(MAX(revision),0) AS revision FROM warp_groups WHERE roll_id=?',
+        (roll_id,),
+    ).fetchone()['revision']
+    next_revision = previous + 1
+    db.execute("UPDATE warp_groups SET state='superseded',updated=? WHERE roll_id=? AND state='active'",
+               (stamp, roll_id))
+    saved = []
+    for group in groups:
+        group_id = identifier()
+        db.execute(
+            '''INSERT INTO warp_groups(id,roll_id,label,policy,basis,state,member_count,observed_start,
+                       observed_end,observed_length_mm,representative_defect,created,updated,revision)
+               VALUES(?,?,?,?,?,'active',?,?,?,?,?,?,?,?)''',
+            (group_id, roll_id, group['label'], group['policy'], group['basis'],
+             group['member_count'], group['observed_start'], group['observed_end'],
+             group['observed_length_mm'], group['representative_defect'], stamp, stamp, next_revision),
+        )
+        for member in group['members']:
+            db.execute(
+                '''INSERT INTO warp_group_members(group_id,defect_id,role,observed_length_mm,mutual_evidence)
+                   VALUES(?,?,?,?,?)''',
+                (group_id, member['defect_id'], member['role'], member['observed_length_mm'],
+                 int(member['mutual_evidence'])),
+            )
+        saved.append(next(item for item in list_warp_groups(db, roll_id) if item['id'] == group_id))
+    log_event(db, roll_id, roll_id, 'warp-groups-adopted', {
+        'policy': groups[0]['policy'] if groups else None, 'group_count': len(groups),
+        'revision': next_revision,
+    })
+    return saved, next_revision
