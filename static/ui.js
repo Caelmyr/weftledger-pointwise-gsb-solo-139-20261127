@@ -34,9 +34,11 @@ export async function api(path, method = 'GET', body, output = 'json') {
   const response = await fetch(path, options);
   if (!response.ok) {
     let detail;
-    try { detail = (await response.json()).error; } catch {}
+    let payload;
+    try { payload = await response.json(); detail = payload.error; } catch {}
     const error = new Error(detail || `Request failed (${response.status})`);
     error.status = response.status;
+    error.details = payload;
     throw error;
   }
   if (output === 'blob') return response.blob();

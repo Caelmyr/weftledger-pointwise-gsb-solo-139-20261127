@@ -1,5 +1,5 @@
 import {
-  act, actions, api, badge, button, closeModal, collect, download, el, esc, fields, fmt, formDialog, link,
+  act, actions, api, badge, button, closeModal, collect, download, el, esc, fields, flag, fmt, formDialog, link,
   longText, metricCards, modal, notice, number, plain, revealBlob, select, show, spanMm, table,
 } from './ui.js';
 
@@ -20,7 +20,11 @@ function readMap(actionsOut) {
 }
 
 export function connectPanes(app) {
-  const view = {defectFilter:'all', atlasTab:'coverage', atlasLane:'', atlasData:null, stock:null, activeProof:null};
+  const view = {
+    defectFilter:'all', atlasTab:'coverage', atlasLane:'', atlasData:null, stock:null,
+    activeProof:null, samplingPlan:null, samplingRoute:null, samplingError:'',
+    replacementStation:'',
+  };
 
   function defects() {
     const host = el('defects');
@@ -245,8 +249,14 @@ export function connectPanes(app) {
     if (!app.data) return;
     const rollId = app.data.roll.id;
     const result = await api(app.path('/atlas') + (view.atlasLane ? '?lane=' + encodeURIComponent(view.atlasLane) : ''));
+    let activeRoute = null;
+    try {
+      activeRoute = await api(app.path('/sampling/route'));
+      if (!activeRoute.id) activeRoute = null;
+    } catch { activeRoute = null; }
     if (app.tab !== 'atlas' || app.data.roll.id !== rollId) return;
     view.atlasData = result;
+    view.samplingRoute = activeRoute;
     host.innerHTML = heading('Roll atlas','Travel along the physical roll and check which original photos contain the evidence.') +
       `<div class="capture-toggles" id="atlasModes">${[['coverage','Photo coverage'],['sample','Sampling route'],['grade','Lot grading']].map(([id,name])=>
       button(name,'tab-'+id,'secondary ' + (view.atlasTab === id ? 'active' : ''))).join('')}</div><div id="atlasDetail"></div>`;
@@ -288,7 +298,11 @@ export function connectPanes(app) {
       </div>
       <div class="stack">
        <article class="work-card"><h3>Read a roll coordinate</h3>
-       ${formFrame('atlasPoint',[number('at_mm','Roll position (mm)',0,{full:true,min:0,max:result.length_mm})],'Find original photos')}<div id="atlasPointResult"></div>
+       ${formFrame('atlasPoint',[number('at_mm','Roll position (mm)',0,{full:true,min:0,max:result.length_mm})],'Find original photos')}
+       <label class="input-group full" for="atlasPointStation">Send a found photo to an unapproved station
+         <select id="atlasPointStation" aria-label="Unapproved station to replace"></select>
+       </label>
+       <div id="atlasPointResult"></div>
        </article>
        <article class="work-card"><h3>Make a contact strip</h3>
        ${formFrame('stripExport',[
@@ -298,12 +312,33 @@ export function connectPanes(app) {
        <img id="stripImage" alt="Calibrated photo contact strip" class="fit-image" hidden></article>
       </div></div>`;
     el('laneFilter').onchange = act(async (event)=>{ view.atlasLane=event.target.value; await atlas(); });
+    renderPointReplacementOptions();
     const pointForm = el('atlasPoint');
     const runPoint = async () => {
       const reading = await api(app.path('/atlas/point'),'POST',{...collect(pointForm),lane:view.atlasLane});
       const transformed = reading.matches.map((item)=>({photo_id:item.id,coordinate:[item.x,item.y],label:item.label}));
-      el('atlasPointResult').innerHTML = readMap(transformed);
-      actions(el('atlasPointResult'),(action)=>openSourceFrom(transformed,action.slice(5)));
+      el('atlasPointResult').innerHTML = transformed.length ? table(
+        ['Photo','Original X/Y','Source','Replace station'],
+        transformed.map((row) => [
+          esc(row.label), esc(row.coordinate.map(fmt).join(' / ')),
+          button('Open photo','open-' + row.photo_id),
+          button('Use this shot','use-' + row.photo_id,'secondary compact'),
+        ]),
+      ) : '<p class="empty">No original photo covers this coordinate.</p>';
+      actions(el('atlasPointResult'), async (action) => {
+        if (action.startsWith('open-')) return openSourceFrom(transformed, action.slice(5));
+        if (action.startsWith('use-')) {
+          const select = el('atlasPointStation');
+          const option = select.selectedOptions[0];
+          const routeId = option?.dataset.route || view.samplingRoute?.id;
+          const stationRowId = select.value;
+          if (!routeId || !stationRowId) throw new Error('Adopt a route and choose an unapproved station first.');
+          const photoId = action.slice('use-'.length);
+          await replaceSamplingPhoto(routeId, stationRowId, photoId);
+          view.atlasTab = 'sample';
+          atlasDetail();
+        }
+      });
     };
     pointForm.onsubmit = act(runPoint);
     host.querySelectorAll('[data-at]').forEach((node)=>{ node.onclick = act(async () => {
@@ -320,6 +355,224 @@ export function connectPanes(app) {
     actions(strip,()=>renderStrip(true));
   }
 
+  function parseGroupText(text) {
+    return String(text || '').split(';').map((chunk) =>
+      chunk.split(',').map((item) => Number(item.trim())).filter(Number.isInteger)).filter((group) => group.length > 1);
+  }
+
+  function samplingRequestBody(form, extra = {}) {
+    const data = collect(form);
+    const groups = parseGroupText(data.comparison_groups);
+    if (extra.groups) groups.push(...extra.groups);
+    const maxInput = form.elements?.max_per_photo;
+    const maxPerPhoto = maxInput?.dataset.touched
+      ? Number(data.max_per_photo || data.stations)
+      : Number(data.stations);
+    return {
+      ...data,
+      stations: Number(data.stations),
+      max_per_photo: maxPerPhoto,
+      defect_checks: Number(data.defect_checks || 0),
+      groups,
+      comparison_groups: groups,
+      unique_intervals: data.unique_intervals !== false,
+      ...extra,
+    };
+  }
+
+  function samplingPlanTable(plan) {
+    if (!plan?.stations?.length) return '<p class="empty">Build a route to see stations.</p>';
+    return `<div class="table-wrap"><table class="record-table sampling-plan-table">
+      <thead><tr><th>Compare</th><th>Station</th><th>Target</th><th>Original view</th><th>Actual span</th><th>Group</th><th>Alternates</th></tr></thead>
+      <tbody>${plan.stations.map((station) => `
+        <tr data-station="${esc(station.station)}">
+          <td><input type="checkbox" class="compare-check" value="${esc(station.station)}"
+             ${station.group_id ? 'checked' : ''}
+             aria-label="Include station ${esc(station.station)} in comparison group"></td>
+          <td><strong>${esc(station.station)}</strong> ${esc(station.type)}</td>
+          <td>${show(station.aim_mm)} mm</td>
+          <td>${station.chosen ? esc(station.chosen.photo_label) : badge(station.result)}</td>
+          <td>${station.chosen ? esc(spanMm(...station.chosen.span_mm)) : '—'}</td>
+          <td>${station.group_id ? `<span class="pill">${esc(station.group_id)}</span>` : '—'}</td>
+          <td>${show(station.alternatives?.length || 0)}</td>
+        </tr>`).join('')}</tbody></table></div>`;
+  }
+
+  function renderSamplingPlan(plan) {
+    const host = el('samplingResult');
+    if (!host) return;
+    view.samplingPlan = plan;
+    host.innerHTML = `${metricCards({
+      Placed: `${plan.summary.placed ?? plan.summary.regular_covered}/${plan.summary.total ?? ''}`,
+      'Regular views': plan.summary.regular_covered,
+      'Defect views': plan.summary.defects_covered,
+      'No source': plan.summary.uncovered,
+      'Calibrated photos': plan.summary.calibrated_photos,
+    })}
+    ${(plan.warnings || []).length ? `<p class="status-line warning">${plan.warnings.map(esc).join('<br>')}</p>` : ''}
+    <div class="actions">
+      ${button('Group checked & replan', 'group-checked', 'secondary')}
+      ${button('Adopt route', 'adopt-route', 'primary')}
+    </div>
+    ${samplingPlanTable(plan)}`;
+    actions(host, async (action) => {
+      const form = el('sampling');
+      if (action === 'group-checked') {
+        const checked = Array.from(host.querySelectorAll('.compare-check:checked'))
+          .map((input) => Number(input.value)).filter(Number.isInteger);
+        if (checked.length < 2) {
+          notice('Tick at least two stations to compare under one photograph.', true);
+          return;
+        }
+        const groups = parseGroupText(form.elements.comparison_groups?.value);
+        groups.push(checked);
+        if (form.elements.comparison_groups)
+          form.elements.comparison_groups.value = groups.map((group) => group.join(',')).join('; ');
+        const next = await api(app.path('/sampling/plan'), 'POST', samplingRequestBody(form));
+        renderSamplingPlan(next);
+      }
+      if (action === 'adopt-route') {
+        const checked = Array.from(host.querySelectorAll('.compare-check:checked'))
+          .map((input) => Number(input.value)).filter(Number.isInteger);
+        const requestBody = samplingRequestBody(form);
+        if (checked.length >= 2) {
+          const checkedSet = new Set(checked);
+          const alreadyGrouped = requestBody.groups.some((group) =>
+            group.length === checked.length && group.every((station) => checkedSet.has(station)));
+          if (!alreadyGrouped) {
+            requestBody.groups = requestBody.groups.filter(
+              (group) => !group.some((station) => checkedSet.has(station)));
+            requestBody.groups.push(checked);
+          }
+          requestBody.comparison_groups = requestBody.groups;
+        }
+        const route = await api(app.path('/sampling/routes'), 'POST', requestBody);
+        view.samplingRoute = route;
+        await renderActiveSamplingRoute();
+        notice('Sampling route adopted. Verify each station before approval.');
+      }
+    });
+  }
+
+  function photoChoices(selected) {
+    const photos = (view.atlasData?.photos || app.data?.photos || []).filter((photo) => photo.start_mm !== null);
+    return photos.map((photo) =>
+      `<option value="${esc(photo.id)}" ${photo.id === selected ? 'selected' : ''}>${esc(photo.label)}</option>`).join('');
+  }
+
+  async function renderActiveSamplingRoute() {
+    const host = el('activeSamplingRoute');
+    if (!host) return;
+    if (!view.samplingRoute?.id) {
+      host.innerHTML = '';
+      return;
+    }
+    const route = view.samplingRoute;
+    host.innerHTML = `<article class="work-card adopted-route" data-route-id="${esc(route.id)}">
+      <div class="section-heading"><h3>Adopted route</h3>
+        <span class="pill">${esc(route.approved_stations?.length || 0)} approved</span></div>
+      <p class="mini-text">${esc(route.label || route.id)} · Revision ${esc(route.revision)}${route.message ? ' · ' + esc(route.message) : ''}</p>
+      ${view.samplingError ? `<p class="status-line error" role="alert">${esc(view.samplingError)}</p>` : ''}
+      ${(route.warnings || []).length ? `<p class="status-line warning">${route.warnings.map(esc).join('<br>')}</p>` : ''}
+      <div class="table-wrap"><table class="record-table route-table">
+        <thead><tr><th>Approved</th><th>Station</th><th>Photo / frame</th><th>Comparison</th><th>Replace photo</th><th></th></tr></thead>
+        <tbody>${route.stations.map((station) => {
+          const sid = station.station_row_id || station.id;
+          const chosen = station.chosen;
+          return `<tr data-station-row="${esc(sid)}" data-station-ref="${esc(station.station)}">
+            <td><input type="checkbox" class="approve-check" data-station-id="${esc(sid)}"
+              aria-label="Approve station ${esc(station.station)}" ${station.approved ? 'checked' : ''}></td>
+            <td><strong>${esc(station.station)}</strong> ${esc(station.type)}<br>
+              <span class="mini-text">target ${show(station.aim_mm)} mm</span></td>
+            <td>${chosen ? `${esc(chosen.photo_label)}<br><span class="mini-text">${esc(spanMm(...chosen.span_mm))}</span>` : badge(station.result)}</td>
+            <td>${station.group_id ? esc(station.group_id) : '—'}</td>
+            <td><select class="replacement-photo" name="photo_id" aria-label="Replacement photo for station ${esc(station.station)}"
+                ${station.approved ? 'disabled' : ''}>${photoChoices(chosen?.photo_id)}</select></td>
+            <td><div class="actions compact">${station.approved
+              ? button('Reopen', `unapprove-${sid}`, 'quiet compact')
+              : button('Approve', `approve-${sid}`, 'primary compact') +
+                button('Replace & reflow', `replace-${sid}`, 'secondary compact')}</div></td>
+          </tr>`;
+        }).join('')}</tbody></table></div>
+      <p class="mini-text">Tip: you can also use <strong>Find original photos</strong> in Photo coverage and send a match to an unapproved station.</p>
+    </article>`;
+
+    host.querySelectorAll('.approve-check').forEach((checkbox) => {
+      checkbox.onchange = act(async () => {
+        const sid = checkbox.dataset.stationId;
+        view.samplingError = '';
+        view.samplingRoute = await api(
+          app.path(`/sampling/routes/${route.id}/stations/${sid}/approval`),
+          checkbox.checked ? 'POST' : 'PUT',
+          {approved: checkbox.checked, revision: route.revision},
+        );
+        await renderActiveSamplingRoute();
+        notice(checkbox.checked ? 'Station approved and locked.' : 'Station reopened.');
+      });
+    });
+    actions(host, async (action, node) => {
+      if (action.startsWith('approve-')) {
+        const sid = action.slice('approve-'.length);
+        view.samplingError = '';
+        view.samplingRoute = await api(
+          app.path(`/sampling/routes/${route.id}/stations/${sid}/approval`), 'POST',
+          {approved: true, revision: route.revision},
+        );
+        await renderActiveSamplingRoute();
+        notice('Station approved and locked.');
+      }
+      if (action.startsWith('unapprove-')) {
+        const sid = action.slice('unapprove-'.length);
+        view.samplingError = '';
+        view.samplingRoute = await api(
+          app.path(`/sampling/routes/${route.id}/stations/${sid}/approval`), 'PUT',
+          {approved: false, revision: route.revision},
+        );
+        await renderActiveSamplingRoute();
+      }
+      if (action.startsWith('replace-')) {
+        const sid = action.slice('replace-'.length);
+        const row = node.closest('tr');
+        const photoId = row.querySelector('.replacement-photo').value;
+        await replaceSamplingPhoto(route.id, sid, photoId);
+      }
+    });
+  }
+
+  async function replaceSamplingPhoto(routeId, stationId, photoId) {
+    view.samplingError = '';
+    try {
+      const route = await api(
+        app.path(`/sampling/routes/${routeId}/stations/${stationId}/replace-photo`),
+        'POST', {photo_id: photoId, revision: view.samplingRoute?.revision},
+      );
+      view.samplingRoute = route;
+      view.samplingError = '';
+      await renderActiveSamplingRoute();
+      if (el('atlasPointStation')) renderPointReplacementOptions();
+      notice(route.message || 'Photograph replaced and unapproved frames reflowed.');
+      return route;
+    } catch (error) {
+      view.samplingError = error.message;
+      if (error.details?.route) view.samplingRoute = error.details.route;
+      await renderActiveSamplingRoute();
+      throw error;
+    }
+  }
+
+  function renderPointReplacementOptions() {
+    const select = el('atlasPointStation');
+    if (!select) return;
+    const route = view.samplingRoute;
+    const options = ['<option value="">Choose unapproved station…</option>'];
+    if (route?.id) {
+      for (const station of route.stations.filter((item) => !item.approved && item.station_row_id)) {
+        options.push(`<option value="${esc(station.station_row_id)}" data-route="${esc(route.id)}">Station ${esc(station.station)}${station.group_id ? ' · ' + esc(station.group_id) : ''}</option>`);
+      }
+    }
+    select.innerHTML = options.join('');
+  }
+
   function atlasSampling() {
     const host = el('atlasDetail');
     const result = view.atlasData;
@@ -327,25 +580,32 @@ export function connectPanes(app) {
      ${formFrame('sampling',[
       number('start_mm','From (mm)',0,{min:0}),number('end_mm','To (mm)',result.length_mm,{min:0}),
       number('sample_mm','Sample length (mm)',12,{min:.5}),number('stations','Regular stations',6,{min:1}),
+      number('max_per_photo','Max stations / photo',6,{min:1,max:96}),
       number('defect_checks','Defect checks',3,{min:0}),number('margin_mm','Photo-edge margin (mm)',0,{min:0}),
+      plain('comparison_groups','Comparison groups','',{full:true,placeholder:'e.g. 1,2; 4,5 — or tick rows after planning'}),
+      flag('unique_intervals','Do not repeat one physical interval',true),
       select('capture','Photo type','overview',[['overview','Overview only'],['all','All captures']]),
       select('mode','Prefer','coverage',[['coverage','More source margin'],['center','Closer to planned marker']]),
      ],'Make sampling route',button('Download sample sheet','sample-sheet'))}
-    </article><article class="work-card"><h3>Sample stations</h3><div id="samplingResult" class="mini-text">Build a route to see the original photo, sensor range and any missing stations.</div></article></div>`;
+    </article><div class="stack"><div id="activeSamplingRoute"></div>
+    <article class="work-card"><h3>Sample stations</h3><div id="samplingResult" class="mini-text">Build a route to arrange overlapping photos, comparison groups, capacity and non-repeating frames.</div></article>
+    </div></div>`;
     const form = el('sampling');
+    form.elements.stations?.addEventListener('change', () => {
+      if (form.elements.max_per_photo && (!form.elements.max_per_photo.dataset.touched))
+        form.elements.max_per_photo.value = form.elements.stations.value;
+    });
+    form.elements.max_per_photo?.addEventListener('input', (event) => { event.target.dataset.touched = '1'; });
     form.onsubmit = act(async () => {
-      const plan = await api(app.path('/sampling'),'POST',collect(form));
-      el('samplingResult').innerHTML = `${metricCards({'Regular views':plan.summary.regular_covered,'Defect views':plan.summary.defects_covered,
-        'No source':plan.summary.uncovered,'Calibrated photos':plan.summary.calibrated_photos})}
-      ${table(['Station','Target','Original view','Actual span','Alternates'],plan.stations.map((station)=>[
-        `${station.station} ${esc(station.type)}`,`${show(station.aim_mm)} mm`,station.chosen ? esc(station.chosen.photo_label) : badge(station.result),
-        station.chosen ? esc(spanMm(...station.chosen.span_mm)) : '—',show(station.alternatives.length),
-      ]))}`;
+      const plan = await api(app.path('/sampling/plan'),'POST',samplingRequestBody(form));
+      renderSamplingPlan(plan);
     });
     actions(form,async () => {
-      const file = await api(app.path('/sampling/page.png'),'POST',collect(form),'blob');
+      const file = await api(app.path('/sampling/page.png'),'POST',samplingRequestBody(form),'blob');
       download(file,'sampling-stations.png');
     });
+    renderActiveSamplingRoute();
+    if (view.samplingPlan) renderSamplingPlan(view.samplingPlan);
   }
 
   function atlasGrade() {
@@ -443,6 +703,14 @@ export function connectPanes(app) {
       if (app.tab === 'atlas') return atlas();
       if (app.tab === 'proof') return proof();
     },
-    reset() { view.atlasLane = ''; view.atlasTab = 'coverage'; view.defectFilter = 'all'; },
+    reset() {
+      view.atlasLane = '';
+      view.atlasTab = 'coverage';
+      view.defectFilter = 'all';
+      view.samplingPlan = null;
+      view.samplingRoute = null;
+      view.samplingError = '';
+      view.replacementStation = '';
+    },
   };
 }

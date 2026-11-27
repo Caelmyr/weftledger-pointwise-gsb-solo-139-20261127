@@ -33,7 +33,10 @@ from .proof import create_proof, pdf_content, proof_index, render_page, section_
 from .quality import quality_csv, quality_report
 from .rectification import rectify_image, rectify_point, swatch_perspective
 from .registration import placement_image, registration, source_points
-from .samples import sample_plan, sample_preview
+from .samples import (
+    create_sampling_route, get_sampling_route, latest_sampling_route, list_sampling_routes,
+    replace_route_photo, sample_plan, sample_preview, set_station_approval,
+)
 from .shade import group_shades, shade_review
 from .splice import splice_check
 from .surface import surface_map, surface_scan
@@ -124,7 +127,10 @@ class Inspection:
 
 
 def read_object():
-    return mapping(request.get_json(), 'JSON request')
+    data = request.get_json(silent=True)
+    if data is None and not request.data:
+        return {}
+    return mapping(data, 'JSON request')
 
 
 def app_data_root():
@@ -155,7 +161,8 @@ def csv_response(value, name):
 def register_errors(app):
     @app.errorhandler(ClientError)
     def client_error(error):
-        return jsonify({'error': str(error)}), error.status
+        payload = getattr(error, 'response_payload', None) or {'error': str(error)}
+        return jsonify(payload), error.status
 
     @app.errorhandler(BadRequest)
     def malformed_request(_error):
@@ -511,6 +518,223 @@ def evidence_routes(app, store):
     @transaction_endpoint(store)
     def inspect_sampling(db, roll_id):
         return jsonify(sample_plan(db, get_roll(db, roll_id), read_object()))
+
+    @app.post('/api/rolls/<roll_id>/sampling/plan')
+    @app.post('/api/rolls/<roll_id>/sampling/preview')
+    @app.post('/api/rolls/<roll_id>/sampling/route/plan')
+    @app.post('/api/rolls/<roll_id>/sampling/route/preview')
+    @app.post('/api/rolls/<roll_id>/sampling/routes/plan')
+    @transaction_endpoint(store)
+    def inspect_sampling_plan(db, roll_id):
+        return jsonify(sample_plan(db, get_roll(db, roll_id), read_object()))
+
+    @app.get('/api/rolls/<roll_id>/sampling/route')
+    @transaction_endpoint(store)
+    def active_sampling_route(db, roll_id):
+        get_roll(db, roll_id)
+        route = latest_sampling_route(db, roll_id)
+        return jsonify(route or {'route': None, 'stations': []})
+
+    @app.post('/api/rolls/<roll_id>/sampling/route')
+    @app.post('/api/rolls/<roll_id>/sampling/route/adopt')
+    @transaction_endpoint(store, write=True)
+    def adopt_sampling_route_singular(db, roll_id):
+        roll = get_roll(db, roll_id, editable=True)
+        route = create_sampling_route(db, roll, read_object())
+        return jsonify(route), 201
+
+    @app.post('/api/rolls/<roll_id>/sampling/adopt')
+    @transaction_endpoint(store, write=True)
+    def adopt_sampling_route_alias(db, roll_id):
+        roll = get_roll(db, roll_id, editable=True)
+        route = create_sampling_route(db, roll, read_object())
+        return jsonify(route), 201
+
+    @app.get('/api/rolls/<roll_id>/sampling/routes')
+    @app.get('/api/rolls/<roll_id>/sampling/plans')
+    @transaction_endpoint(store)
+    def sampling_routes(db, roll_id):
+        get_roll(db, roll_id)
+        return jsonify(list_sampling_routes(db, roll_id))
+
+    @app.post('/api/rolls/<roll_id>/sampling/routes')
+    @app.post('/api/rolls/<roll_id>/sampling/plans')
+    @transaction_endpoint(store, write=True)
+    def create_sampling_route_endpoint(db, roll_id):
+        roll = get_roll(db, roll_id, editable=True)
+        route = create_sampling_route(db, roll, read_object())
+        return jsonify(route), 201
+
+    @app.get('/api/rolls/<roll_id>/sampling/routes/<route_id>')
+    @app.get('/api/rolls/<roll_id>/sampling/plans/<route_id>')
+    @transaction_endpoint(store)
+    def read_sampling_route(db, roll_id, route_id):
+        get_roll(db, roll_id)
+        return jsonify(get_sampling_route(db, route_id, roll_id))
+
+    @app.get('/api/rolls/<roll_id>/sampling/route/<route_id>')
+    @transaction_endpoint(store)
+    def read_sampling_route_singular(db, roll_id, route_id):
+        get_roll(db, roll_id)
+        return jsonify(get_sampling_route(db, route_id, roll_id))
+
+    def _approval_response(db, roll_id, route_id, station_id, data):
+        roll = get_roll(db, roll_id, editable=True)
+        return set_station_approval(db, roll, route_id, station_id, data)
+
+    @app.post('/api/rolls/<roll_id>/sampling/routes/<route_id>/stations/<station_id>/approve')
+    @app.put('/api/rolls/<roll_id>/sampling/routes/<route_id>/stations/<station_id>/approve')
+    @transaction_endpoint(store, write=True)
+    def approve_sampling_station(db, roll_id, route_id, station_id):
+        return jsonify(_approval_response(db, roll_id, route_id, station_id, read_object()))
+
+    @app.post('/api/rolls/<roll_id>/sampling/routes/<route_id>/stations/<station_id>/verify')
+    @transaction_endpoint(store, write=True)
+    def verify_sampling_station(db, roll_id, route_id, station_id):
+        data = read_object()
+        return jsonify(_approval_response(db, roll_id, route_id, station_id,
+                                         {**data, 'approved': True}))
+
+    @app.patch('/api/rolls/<roll_id>/sampling/routes/<route_id>/stations/<station_id>')
+    @app.put('/api/rolls/<roll_id>/sampling/routes/<route_id>/stations/<station_id>')
+    @app.post('/api/rolls/<roll_id>/sampling/routes/<route_id>/stations/<station_id>/edit')
+    @transaction_endpoint(store, write=True)
+    def edit_sampling_station(db, roll_id, route_id, station_id):
+        data = read_object()
+        if data.get('photo_id') or data.get('alternative_id') or data.get('photo'):
+            return jsonify(_replace_response(db, roll_id, route_id, station_id, data))
+        if 'approved' in data or 'status' in data:
+            if 'approved' not in data and data.get('status'):
+                data = {**data, 'approved': data.get('status') == 'approved'}
+            return jsonify(_approval_response(db, roll_id, route_id, station_id, data))
+        return jsonify(get_sampling_route(db, route_id, roll_id))
+
+    @app.put('/api/rolls/<roll_id>/sampling/routes/<route_id>/stations/<station_id>/approval')
+    @app.post('/api/rolls/<roll_id>/sampling/routes/<route_id>/stations/<station_id>/approval')
+    @transaction_endpoint(store, write=True)
+    def approval_sampling_station_state(db, roll_id, route_id, station_id):
+        return jsonify(_approval_response(db, roll_id, route_id, station_id, read_object()))
+
+    @app.post('/api/rolls/<roll_id>/sampling/routes/<route_id>/approve')
+    @transaction_endpoint(store, write=True)
+    def approve_sampling_route_body(db, roll_id, route_id):
+        data = read_object()
+        station_id = required_text(data.get('station_id') or data.get('station'), 'Station ID', 60)
+        return jsonify(_approval_response(db, roll_id, route_id, station_id, data))
+
+    def _replace_response(db, roll_id, route_id, station_id, data):
+        roll = get_roll(db, roll_id, editable=True)
+        return replace_route_photo(db, roll, route_id, station_id, data)
+
+    @app.post('/api/rolls/<roll_id>/sampling/routes/<route_id>/stations/<station_id>/replace-photo')
+    @app.post('/api/rolls/<roll_id>/sampling/routes/<route_id>/stations/<station_id>/replace')
+    @transaction_endpoint(store, write=True)
+    def replace_sampling_photo(db, roll_id, route_id, station_id):
+        return jsonify(_replace_response(db, roll_id, route_id, station_id, read_object()))
+
+    @app.put('/api/rolls/<roll_id>/sampling/routes/<route_id>/stations/<station_id>/photo')
+    @app.post('/api/rolls/<roll_id>/sampling/routes/<route_id>/stations/<station_id>/photo')
+    @transaction_endpoint(store, write=True)
+    def put_sampling_photo(db, roll_id, route_id, station_id):
+        return jsonify(_replace_response(db, roll_id, route_id, station_id, read_object()))
+
+    @app.post('/api/rolls/<roll_id>/sampling/routes/<route_id>/replace')
+    @app.post('/api/rolls/<roll_id>/sampling/routes/<route_id>/replan')
+    @transaction_endpoint(store, write=True)
+    def replace_sampling_photo_route_body(db, roll_id, route_id):
+        data = read_object()
+        station_id = required_text(
+            data.get('station_id') or data.get('station') or data.get('station_ref'),
+            'Station ID', 60,
+        )
+        return jsonify(_replace_response(db, roll_id, route_id, station_id, data))
+
+    @app.post('/api/rolls/<roll_id>/sampling/routes/<route_id>/action')
+    @transaction_endpoint(store, write=True)
+    def sampling_route_action(db, roll_id, route_id):
+        data = read_object()
+        action = data.get('action') or data.get('type')
+        station_id = required_text(
+            data.get('station_id') or data.get('station') or data.get('station_ref'),
+            'Station ID', 60,
+        )
+        if action in ('approve', 'approval', 'set-approval'):
+            return jsonify(_approval_response(db, roll_id, route_id, station_id, data))
+        if action in ('replace-photo', 'replace_photo', 'photo', 'replan'):
+            return jsonify(_replace_response(db, roll_id, route_id, station_id, data))
+        raise ClientError('Unknown sampling route action.')
+
+    @app.post('/api/rolls/<roll_id>/sampling/stations/<station_id>/approve')
+    @transaction_endpoint(store, write=True)
+    def approve_sampling_station_without_route(db, roll_id, station_id):
+        row = db.execute(
+            '''SELECT route_id FROM sampling_stations
+               WHERE roll_id=? AND (id=? OR station_ref=?) LIMIT 1''',
+            (roll_id, station_id, station_id),
+        ).fetchone()
+        if row is None:
+            raise ClientError('Could not find that sampling station.', 404)
+        return jsonify(_approval_response(db, roll_id, row['route_id'], station_id, read_object()))
+
+    @app.post('/api/rolls/<roll_id>/sampling/stations/<station_id>/replace-photo')
+    @transaction_endpoint(store, write=True)
+    def replace_sampling_station_without_route(db, roll_id, station_id):
+        row = db.execute(
+            '''SELECT route_id FROM sampling_stations
+               WHERE roll_id=? AND (id=? OR station_ref=?) LIMIT 1''',
+            (roll_id, station_id, station_id),
+        ).fetchone()
+        if row is None:
+            raise ClientError('Could not find that sampling station.', 404)
+        return jsonify(_replace_response(db, roll_id, row['route_id'], station_id, read_object()))
+
+    @app.post('/api/rolls/<roll_id>/sampling/stations/<station_id>/verify')
+    @transaction_endpoint(store, write=True)
+    def verify_sampling_station_without_route(db, roll_id, station_id):
+        row = db.execute(
+            '''SELECT route_id FROM sampling_stations
+               WHERE roll_id=? AND (id=? OR station_ref=?) LIMIT 1''',
+            (roll_id, station_id, station_id),
+        ).fetchone()
+        if row is None:
+            raise ClientError('Could not find that sampling station.', 404)
+        data = read_object()
+        return jsonify(_approval_response(db, roll_id, row['route_id'], station_id,
+                                         {**data, 'approved': True}))
+
+    @app.post('/api/rolls/<roll_id>/sampling/approve')
+    @app.post('/api/rolls/<roll_id>/sampling/verify')
+    @transaction_endpoint(store, write=True)
+    def approve_latest_sampling_station(db, roll_id):
+        data = read_object()
+        route_id = data.get('route_id') or data.get('routeId')
+        if not route_id:
+            route = latest_sampling_route(db, roll_id)
+            if not route:
+                raise ClientError('Adopt a sampling route before approving stations.', 404)
+            route_id = route['id']
+        station_id = required_text(
+            data.get('station_id') or data.get('stationId') or data.get('station'),
+            'Station ID', 60,
+        )
+        return jsonify(_approval_response(db, roll_id, route_id, station_id, data))
+
+    @app.post('/api/rolls/<roll_id>/sampling/replace')
+    @app.post('/api/rolls/<roll_id>/sampling/replan')
+    @transaction_endpoint(store, write=True)
+    def replace_latest_sampling_station(db, roll_id):
+        data = read_object()
+        route_id = data.get('route_id') or data.get('routeId')
+        if not route_id:
+            route = latest_sampling_route(db, roll_id)
+            if not route:
+                raise ClientError('Adopt a sampling route before replacing a photograph.', 404)
+            route_id = route['id']
+        station_id = required_text(
+            data.get('station_id') or data.get('stationId') or data.get('station'),
+            'Station ID', 60,
+        )
+        return jsonify(_replace_response(db, roll_id, route_id, station_id, data))
 
     @app.post('/api/rolls/<roll_id>/sampling/page.png')
     @transaction_endpoint(store)

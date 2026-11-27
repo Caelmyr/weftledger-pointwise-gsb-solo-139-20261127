@@ -111,6 +111,35 @@ CREATE TABLE IF NOT EXISTS proofs (
     created INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS proofs_by_roll ON proofs(roll_id, created);
+CREATE TABLE IF NOT EXISTS sampling_routes (
+    id TEXT PRIMARY KEY,
+    roll_id TEXT NOT NULL REFERENCES rolls(id) ON DELETE CASCADE,
+    label TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','archived','discarded')),
+    request TEXT NOT NULL,
+    plan TEXT NOT NULL,
+    message TEXT NOT NULL DEFAULT '',
+    revision INTEGER NOT NULL DEFAULT 1,
+    created INTEGER NOT NULL,
+    updated INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sampling_routes_roll ON sampling_routes(roll_id, created);
+CREATE TABLE IF NOT EXISTS sampling_stations (
+    id TEXT PRIMARY KEY,
+    route_id TEXT NOT NULL REFERENCES sampling_routes(id) ON DELETE CASCADE,
+    roll_id TEXT NOT NULL REFERENCES rolls(id) ON DELETE CASCADE,
+    station_index INTEGER NOT NULL,
+    station_ref TEXT NOT NULL,
+    group_key TEXT,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved')),
+    approved INTEGER NOT NULL DEFAULT 0 CHECK(approved IN (0,1)),
+    assignment TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    created INTEGER NOT NULL,
+    updated INTEGER NOT NULL,
+    UNIQUE(route_id, station_ref)
+);
+CREATE INDEX IF NOT EXISTS sampling_stations_route ON sampling_stations(route_id, station_index);
 """
 
 
