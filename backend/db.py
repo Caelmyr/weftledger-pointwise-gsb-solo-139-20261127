@@ -111,6 +111,17 @@ CREATE TABLE IF NOT EXISTS proofs (
     created INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS proofs_by_roll ON proofs(roll_id, created);
+CREATE TABLE IF NOT EXISTS shade_adoptions (
+    id TEXT PRIMARY KEY,
+    roll_id TEXT NOT NULL REFERENCES rolls(id) ON DELETE CASCADE,
+    strategy TEXT NOT NULL,
+    tolerance REAL NOT NULL,
+    plan TEXT NOT NULL,
+    adoption TEXT NOT NULL,
+    measurement_id TEXT REFERENCES measurements(id) ON DELETE SET NULL,
+    created INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS shade_adoptions_roll ON shade_adoptions(roll_id, created);
 """
 
 
@@ -225,6 +236,33 @@ def get_proof(db, proof_id, roll_id=None):
     if row is None or (roll_id is not None and row['roll_id'] != roll_id):
         raise ClientError('Could not find this proof.', 404)
     return unpack_row(row, ('snapshot',))
+
+
+def save_shade_adoption(db, roll_id, strategy, tolerance, plan, adoption, measurement_id=None):
+    adoption_id = identifier()
+    db.execute(
+        '''INSERT INTO shade_adoptions(id,roll_id,strategy,tolerance,plan,adoption,measurement_id,created)
+           VALUES(?,?,?,?,?,?,?,?)''',
+        (adoption_id, roll_id, strategy, float(tolerance), pack(plan), pack(adoption),
+         measurement_id, now()),
+    )
+    log_event(db, roll_id, adoption_id, 'shade-groups-adopted', {'strategy': strategy})
+    return get_shade_adoption(db, adoption_id, roll_id)
+
+
+def get_shade_adoption(db, adoption_id, roll_id=None):
+    row = db.execute('SELECT * FROM shade_adoptions WHERE id=?', (adoption_id,)).fetchone()
+    if row is None or (roll_id is not None and row['roll_id'] != roll_id):
+        return None
+    return unpack_row(row, ('plan', 'adoption'))
+
+
+def latest_shade_adoption(db, roll_id):
+    row = db.execute(
+        'SELECT * FROM shade_adoptions WHERE roll_id=? ORDER BY created DESC,id DESC LIMIT 1',
+        (roll_id,),
+    ).fetchone()
+    return unpack_row(row, ('plan', 'adoption')) if row else None
 
 
 def check_revision(row, request):

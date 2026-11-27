@@ -33,7 +33,7 @@ export const tools = {
     fields:[number('divisions','Tiles per side',6,{min:3}),number('tolerance_pct','Allowed light variation (%)',12,{min:.2})]},
   shade: {name:'Shade comparison', draw:'patches', pair:'optional', hint:'Drag two or more swatches. Use the same lighting for paired photos.',
     fields:[number('reference_sample','Reference swatch',1,{min:1}), number('tolerance','ΔE00 limit',2,{min:.05}),number('clip_pct','Outlier clip (%)',5,{min:0,max:30})]},
-  'shade-groups': {name:'Shade groups', draw:'patches', pair:'optional', hint:'Drag two or more swatches to group them by complete mutual shade agreement.',
+  'shade-groups': {name:'Shade groups', draw:'patches', pair:'optional', hint:'Drag one box per fabric swatch (any photo). Add reference-card numbers, box each same-number card in that swatch’s photo and tick the clear ones. Plans require one shared card number and every corrected pairwise ΔE00 inside the limit.',
     fields:[number('tolerance','ΔE00 limit',2,{min:.05}),number('clip_pct','Outlier clip (%)',5,{min:0,max:30})]},
   loupe: {name:'Original pixel loupe', draw:'single', hint:'Click a pixel to show its exact RGB and nearby cloth at native resolution.',
     fields:[number('radius_px','Neighborhood radius (px)',10,{min:1,max:70}),select('view','Display','original',['original','luma','contrast'])]},

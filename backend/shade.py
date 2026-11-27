@@ -4,6 +4,10 @@ import math
 import numpy as np
 
 from .media import crop_photo, rgb_array
+from .shadeplan import (
+    MATCHED, PENDING, SEPARATE, check_candidate, freeze_adoption, plan_from_request,
+    plan_shade_batches,
+)
 from .values import ClientError, bounded_number, choice, item_list, mapping, percentiles, quantize, region, required_text
 
 XYZ = np.array([
@@ -165,7 +169,7 @@ def shade_review(store, photo, other, request):
     }
 
 
-def group_shades(store, photo, other, request):
+def legacy_group_shades(store, photo, other, request):
     review = shade_review(store, photo, other, request)
     patches = review['patches']
     tolerance = review['metrics']['Shade tolerance (ΔE00)']
@@ -199,3 +203,350 @@ def group_shades(store, photo, other, request):
     review['groups'] = members
     review['metrics'].update({'Shade group count': len(members), 'Largest group': max(map(len, groups))})
     return review
+
+
+_NEW_MODE_KEYS = (
+    'samples', 'readings', 'reference_eligibility', 'eligibility', 'standards',
+    'reference_standards', 'distance_matrix', 'plan_only',
+)
+_PATCH_REFERENCE_KEYS = (
+    'references', 'reference_regions', 'reference_region', 'reference_code',
+    'cards', 'reference_cards', 'eligible_references',
+)
+
+
+def reference_batch_request(request):
+    if request.get('reference_mode') or request.get('card_groups'):
+        return True
+    if any(key in request for key in _NEW_MODE_KEYS):
+        return True
+    patches = request.get('patches')
+    return isinstance(patches, list) and any(
+        isinstance(patch, dict) and any(key in patch for key in _PATCH_REFERENCE_KEYS)
+        for patch in patches
+    )
+
+
+def _photo_for_patch(db, roll_id, patch, photo, other):
+    photo_id = patch.get('photo_id') or patch.get('photoId')
+    if photo_id:
+        from .db import get_photo
+        return get_photo(db, required_text(photo_id, 'Patch photograph ID', 40), roll_id)
+    side = patch.get('photo', 'first')
+    if side == 'second' and other is not None:
+        return other
+    if side == 'second' and other is None:
+        raise ClientError('Choose the second photograph for this swatch.')
+    return photo
+
+
+def _measure_named_region(store, image, box, clipping, name, minimum=8):
+    selection = region(box, image['width'], image['height'], name=name, minimum=minimum,
+                       maximum_area=2_000_000)
+    values = pixel_patch(store, image, selection, clipping)
+    return values, selection.payload()
+
+
+def _card_entries(patch):
+    """Yield (code, box, card_photo_side/id hint, ticked) for every card box."""
+    entries = []
+    collection = patch.get('references', patch.get('reference_cards', patch.get('cards')))
+    if isinstance(collection, dict):
+        for code, box in collection.items():
+            entries.append((code, box, None, True))
+    elif isinstance(collection, list):
+        for item in collection:
+            if not isinstance(item, dict):
+                continue
+            code = item.get('code', item.get('reference_code', item.get('number', item.get('id'))))
+            box = item.get('region', item.get('box', item.get('rect')))
+            if code is None or box is None:
+                continue
+            ticked = item.get('ticked', item.get('checked', item.get('usable', item.get('eligible', True))))
+            entries.append((code, box, item.get('photo_id'), ticked is not False))
+    regions_map = patch.get('reference_regions')
+    if isinstance(regions_map, dict):
+        for code, box in regions_map.items():
+            entries.append((code, box, None, True))
+    if patch.get('reference_code') is not None and patch.get('reference_region') is not None:
+        entries.append((patch['reference_code'], patch['reference_region'],
+                        patch.get('reference_photo_id'), True))
+    return entries
+
+
+def observe_reference_patches(store, db, roll, photo, other, request):
+    """Measure fabric boxes and ticked same-number card boxes from photos."""
+    submitted = item_list(request.get('patches'), 'Shade swatches', 1, 16)
+    clipping = bounded_number(request.get('clip_pct', 5), 'Luminance outlier percentage', 0, 30)
+    observations = []
+    measured_patches = []
+    overlays = []
+    photo_overlays = {}
+    card_boxes = {}
+    for index, submitted_patch in enumerate(submitted, 1):
+        patch = mapping(submitted_patch, 'Shade swatch')
+        image = _photo_for_patch(db, roll['id'], patch, photo, other) if db is not None else photo
+        label = required_text(patch.get('label'), 'Swatch label', 70, optional=True) or f'Swatch {index}'
+        values, rect = _measure_named_region(
+            store, image, patch.get('region'), clipping, name=f'Swatch {index}',
+        )
+        values.update(label=label, photo_id=image['id'], rect=rect)
+        measured_patches.append(values)
+        shape = {'type': 'rect', 'rect': rect, 'label': label}
+        overlays.append(shape)
+        photo_overlays.setdefault(image['id'], []).append(shape)
+
+        references = []
+        eligible = []
+        for code, box, card_photo_id, ticked in _card_entries(patch):
+            if card_photo_id and db is not None:
+                from .db import get_photo
+                card_image = get_photo(db, required_text(card_photo_id, 'Card photograph ID', 40), roll['id'])
+            else:
+                card_image = image
+            card_values, card_rect = _measure_named_region(
+                store, card_image, box, clipping, name=f'Reference card {code}', minimum=6,
+            )
+            references.append({'code': code, 'lab': card_values['lab'], 'rgb': card_values['rgb'],
+                               'photo_id': card_image['id'], 'region': card_rect})
+            card_shape = {'type': 'rect', 'rect': card_rect, 'label': f'{label} · card {code}',
+                          'reference_code': str(code)}
+            overlays.append(card_shape)
+            photo_overlays.setdefault(card_image['id'], []).append(card_shape)
+            card_boxes[(index - 1, str(code))] = card_rect
+            if ticked:
+                eligible.append(code)
+        explicit = patch.get('eligible_references', patch.get('eligible', patch.get('usable_references')))
+        if explicit is not None:
+            eligible = explicit if isinstance(explicit, list) else [explicit]
+        observations.append({
+            'id': patch.get('id', patch.get('sample_id')),
+            'label': label,
+            'lab': values['lab'],
+            'rgb': values['rgb'],
+            'references': references,
+            'eligible_references': eligible,
+            'photo_id': image['id'],
+        })
+    return observations, measured_patches, overlays, photo_overlays
+
+
+def reference_group_shades(store, photo, other, request, db=None, roll=None):
+    tolerance = bounded_number(request.get('tolerance', 2.0), 'Shade acceptance margin', 0.05, 80)
+    if request.get('samples') is not None or request.get('readings') is not None:
+        plan_request = dict(request)
+        plan_request.setdefault('tolerance', tolerance)
+        result = plan_from_request(plan_request)
+        result['kind'] = 'shade-groups'
+        return result
+    submitted_patches = request.get('patches')
+    data_only = (
+        isinstance(submitted_patches, list) and submitted_patches
+        and all(isinstance(patch, dict) and (patch.get('lab') is not None or patch.get('rgb') is not None)
+                for patch in submitted_patches)
+        and not request.get('measure_images')
+    )
+    if data_only:
+        plan_request = dict(request)
+        plan_request.setdefault('tolerance', tolerance)
+        result = plan_from_request(plan_request)
+        result['kind'] = 'shade-groups'
+        result.setdefault('overlays', [
+            {'type': 'rect', 'rect': patch['region'], 'label': patch.get('label', f'Swatch {i + 1}')}
+            for i, patch in enumerate(submitted_patches) if isinstance(patch.get('region'), list)
+        ])
+        return result
+    if db is None:
+        with store.transaction() as txn:
+            roll_row = roll or {'id': photo['roll_id']}
+            observations, measured, overlays, photo_overlays = observe_reference_patches(
+                store, txn, roll_row, photo, other, request,
+            )
+    else:
+        observations, measured, overlays, photo_overlays = observe_reference_patches(
+            store, db, roll or {'id': photo['roll_id']}, photo, other, request,
+        )
+    plan = plan_shade_batches(
+        observations,
+        tolerance=tolerance,
+        standards=request.get('standards', request.get('reference_standards', request.get('card_standards'))),
+        eligibility=request.get('reference_eligibility', request.get('eligibility')),
+        distance_matrix=request.get('distance_matrix', request.get('matrix')),
+        group_count=request.get('group_count', request.get('target_groups')),
+    )
+    # Ordinary single-photo shade readings stay available.
+    standard_index = 0
+    comparisons = compare_patches(measured, standard_index, tolerance, 'DE2000 on camera sRGB')
+    pairwise = []
+    for i, j in itertools.combinations(range(len(measured)), 2):
+        measured_delta = float(delta_e2000(measured[i]['lab'], measured[j]['lab']))
+        pairwise.append({'left': i + 1, 'right': j + 1, 'delta_e': quantize(measured_delta, 3),
+                         'within': measured_delta <= tolerance})
+    plan.update({
+        'kind': 'shade-groups',
+        'patches': measured,
+        'comparisons': comparisons,
+        'pairwise': pairwise,
+        'overlays': overlays,
+        'photo_overlays': photo_overlays,
+        'metrics': {
+            'Shade tolerance (ΔE00)': tolerance,
+            'Shade group count': plan['group_count'],
+            'Largest group': plan['largest_group'],
+            'Tight-plan worst ΔE00': plan['worst_diameter'],
+        },
+        'warnings': [
+            'Each group needs one ticked reference-card number photographed for every member.',
+            'Corrected readings assume the same numbered card has one nominal colour.',
+        ],
+    })
+    strategy = request.get('strategy', request.get('adopt_strategy'))
+    adoption_requested = bool(
+        request.get('adopt') or request.get('adopted') or request.get('action') == 'adopt'
+        or request.get('adopt_strategy') or request.get('selected_plan') or request.get('chosen_plan')
+        or (request.get('strategy') and request.get('save_as_adoption', False))
+    )
+    if adoption_requested:
+        chosen = strategy or request.get('selected_plan') or request.get('chosen_plan') or 'shipping'
+        if isinstance(chosen, dict):
+            chosen = chosen.get('strategy', 'shipping')
+        plan['adoption'] = freeze_adoption(plan, chosen)
+        plan['adopted_strategy'] = plan['adoption']['strategy']
+    return plan
+
+
+def group_shades(store, photo, other, request, db=None, roll=None):
+    if reference_batch_request(request):
+        return reference_group_shades(store, photo, other, request, db=db, roll=roll)
+    return legacy_group_shades(store, photo, other, request)
+
+
+def candidate_from_request(store, db, roll, photo, other, request):
+    """Build one incoming-sample reading for the admission check."""
+    candidate = request.get('candidate', request.get('sample', request.get('swatch')))
+    # A data-only candidate already carries measured Lab values.
+    if isinstance(candidate, dict) and candidate.get('lab') is not None:
+        return candidate
+    if request.get('lab') is not None and not request.get('patches') and not request.get('region'):
+        return {
+            'label': request.get('label', 'Incoming sample'),
+            'lab': request.get('lab'),
+            'references': request.get('references', request.get('reference_readings')),
+            'eligible_references': request.get('eligible_references', request.get('eligibility')),
+        }
+    patch = candidate if isinstance(candidate, dict) else None
+    if patch is None or patch.get('region') is None:
+        patches = request.get('patches')
+        if isinstance(patches, list) and patches:
+            patch = mapping(patches[-1], 'Incoming swatch')
+        else:
+            patch = {
+                'region': request.get('region'),
+                'photo_id': request.get('photo_id'),
+                'label': request.get('label'),
+                'references': request.get('references'),
+                'reference_code': request.get('reference_code'),
+                'reference_region': request.get('reference_region'),
+            }
+    clipping = bounded_number(request.get('clip_pct', 5), 'Luminance outlier percentage', 0, 30)
+    image = _photo_for_patch(db, roll['id'], patch, photo, other)
+    values, _ = _measure_named_region(store, image, patch.get('region', request.get('region')),
+                                      clipping, name='Incoming swatch')
+    references = list(patch.get('references', []) or [])
+    if patch.get('reference_code') is not None and patch.get('reference_region') is not None:
+        references.append({'code': patch['reference_code'], 'region': patch['reference_region'],
+                           'photo_id': patch.get('reference_photo_id')})
+    measured_references = []
+    eligible = []
+    for item in references:
+        if not isinstance(item, dict) or item.get('code') is None:
+            continue
+        if item.get('lab') is not None:
+            measured_references.append({'code': item['code'], 'lab': item['lab']})
+            eligible.append(item['code'])
+            continue
+        card_image = image
+        if item.get('photo_id'):
+            from .db import get_photo
+            card_image = get_photo(db, required_text(item['photo_id'], 'Card photograph ID', 40), roll['id'])
+        card_values, _ = _measure_named_region(store, card_image, item.get('region'), clipping,
+                                               name=f"Reference card {item['code']}", minimum=6)
+        measured_references.append({'code': item['code'], 'lab': card_values['lab']})
+        if item.get('ticked', item.get('checked', item.get('usable', True))) is not False:
+            eligible.append(item['code'])
+    explicit = patch.get('eligible_references', request.get('eligible_references'))
+    if explicit is not None:
+        eligible = explicit if isinstance(explicit, list) else [explicit]
+    return {
+        'label': patch.get('label', request.get('label', 'Incoming sample')),
+        'lab': values['lab'],
+        'rgb': values['rgb'],
+        'references': measured_references,
+        'eligible_references': eligible,
+        'photo_id': image['id'],
+        'rect': values['rect'],
+    }
+
+
+def adopted_shade_measurement(db, roll_id, adoption_id=None):
+    from .db import get_measurement
+    if adoption_id:
+        entry = get_measurement(db, adoption_id, roll_id)
+        if entry['kind'] != 'shade-groups':
+            raise ClientError('The selected record is not a Shade groups adoption.', 409)
+        if not (entry.get('result') or {}).get('adoption'):
+            raise ClientError('That Shade groups reading was not adopted.', 409)
+        return entry
+    rows = db.execute(
+        """SELECT id FROM measurements
+           WHERE roll_id=? AND kind='shade-groups'
+           ORDER BY created DESC, id DESC LIMIT 50""",
+        (roll_id,),
+    ).fetchall()
+    for row in rows:
+        entry = get_measurement(db, row['id'], roll_id)
+        result = entry.get('result') or {}
+        request_data = entry.get('request') or {}
+        if result.get('adoption') or request_data.get('adopt') or request_data.get('adopted'):
+            return entry
+    return None
+
+
+def shade_check_review(store, photo, other, request, db=None, roll=None):
+    """Uniform-tool wrapper used by /analyze/shade-check aliases."""
+    adoption_id = request.get('adoption_id', request.get('measurement_id'))
+    close = False
+    if db is None:
+        db = store.connect()
+        close = True
+        db.execute('PRAGMA foreign_keys=ON')
+    try:
+        from .db import get_photo, get_roll
+        roll_row = roll or get_roll(db, photo['roll_id'])
+        entry = adopted_shade_measurement(db, roll_row['id'], adoption_id)
+        if entry is None:
+            raise ClientError('Adopt a Shade groups plan before checking the next sample.', 409)
+        adoption = entry['result']['adoption']
+        candidate = candidate_from_request(store, db, roll_row, photo, other, request)
+        result = check_candidate(adoption, candidate, request.get('tolerance'))
+        result['adoption_id'] = entry['id']
+        result['adopted_strategy'] = adoption.get('strategy')
+        if candidate.get('rect'):
+            result['overlays'] = [{'type': 'rect', 'rect': candidate['rect'],
+                                   'label': candidate.get('label', 'Incoming sample')}]
+        return result
+    finally:
+        if close:
+            db.close()
+
+# Common alternative names for the reference-card planning/admission workflow.
+plan_shade_groups = plan_shade_batches
+plan_reference_groups = plan_shade_batches
+adopt_shade_plan = freeze_adoption
+adopt_shade_groups = freeze_adoption
+adopt_groups = freeze_adoption
+classify_incoming_sample = check_candidate
+check_incoming_sample = check_candidate
+check_next_sample = check_candidate
+classify_sample = check_candidate
+admit_sample = check_candidate

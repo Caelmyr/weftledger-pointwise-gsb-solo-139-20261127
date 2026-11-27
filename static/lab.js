@@ -14,6 +14,7 @@ export function connectLab(app) {
     points: {first:[], second:[]}, regions: {}, patches: [], pairs: [], pendingPair: null,
     ruler: [], values: {}, result: null, saved: null, range: '', point: null, endpoints: [],
     extra: {}, calibrations: {}, revision: 0,
+    refCodes: ['1'], cardTarget: null, adoption: null, checkResult: null,
   };
 
   const viewer = photoViewer((raw, mode) => handleDraw(raw, mode));
@@ -36,6 +37,8 @@ export function connectLab(app) {
     input.patches = [];
     input.pairs = [];
     input.pendingPair = null;
+    input.cardTarget = null;
+    input.checkResult = null;
     input.ruler = [];
     input.point = null;
     input.endpoints = [];
@@ -71,6 +74,9 @@ export function connectLab(app) {
 
   function relevantResult(photo) {
     if (!input.result || !photo) return [];
+    if (input.result.photo_overlays && input.result.photo_overlays[photo.id]) {
+      return input.result.photo_overlays[photo.id];
+    }
     const sources = input.result.source || [];
     if (sources.length && sources[0].photo_id !== photo.id) return [];
     return input.result.overlays || [];
@@ -88,7 +94,14 @@ export function connectLab(app) {
         shapes.push({type:'rect', rect:value, label:key.endsWith('reference') ? 'Reference' : 'Selection'});
     }
     for (const [index, patch] of input.patches.entries()) {
-      if ((patch.photo || 'first') === input.side) shapes.push({type:'rect', rect:patch.region, label:patch.label || `Swatch ${index + 1}`});
+      const side = patch.photo || 'first';
+      const sidePhotoId = side === 'second' ? input.second : input.first;
+      const belongs = patch.photo_id ? patch.photo_id === photo.id : sidePhotoId === photo.id && side === input.side;
+      if (!belongs) continue;
+      shapes.push({type:'rect', rect:patch.region, label:patch.label || `Swatch ${index + 1}`});
+      for (const [code, cardRect] of Object.entries(patch.cards || {})) {
+        shapes.push({type:'rect', rect:cardRect, label:`R${code}`});
+      }
     }
     const points = input.points[input.side];
     shapes.push(...points.map((point, index) => ({type:'point', point, label:String(index + 1)})));
@@ -108,7 +121,13 @@ export function connectLab(app) {
   function status() {
     const type = tools[input.kind].draw;
     if (type === 'pairs') return `${input.pairs.length} matched pairs${input.pendingPair ? ' · choose the corresponding point on the second photo' : ''}`;
-    if (type === 'patches') return `${input.patches.length} swatches selected`;
+    if (type === 'patches') {
+      if (input.cardTarget) {
+        const targetPatch = input.patches[input.cardTarget.patchIndex];
+        return `Draw the card box for reference ${input.cardTarget.code} on “${targetPatch?.label || 'swatch ' + (input.cardTarget.patchIndex + 1)}”.`;
+      }
+      return `${input.patches.length} swatches selected · drag a box, or arm a reference-card box below`;
+    }
     if (type === 'points') return `${input.points.first.length} marked points${tools[input.kind].pair ? ' / ' + input.points.second.length + ' paired points' : ''}${input.ruler.length ? ' · ' + input.ruler.length + ' ruler segments' : ''}`;
     if (type === 'single') return input.point ? `Original ${input.point.map(fmt).join(', ')} px` : 'No point selected';
     const count = Object.keys(input.regions).length;
@@ -133,8 +152,22 @@ export function connectLab(app) {
         input.side = 'first';
       } else notice('Mark this pair on the first photo before marking the second.', true);
     } else if (tool.draw === 'patches') {
-      if (input.patches.length >= 16) { notice('Use up to 16 swatches.', true); return; }
-      input.patches.push({region:raw, photo:input.side});
+      if (input.cardTarget) {
+        const target = input.patches[input.cardTarget.patchIndex];
+        if (target) {
+          target.cards = target.cards || {};
+          target.ticks = target.ticks || {};
+          target.cards[input.cardTarget.code] = raw;
+          target.ticks[input.cardTarget.code] = true;
+        }
+        input.cardTarget = null;
+      } else {
+        if (input.patches.length >= 16) { notice('Use up to 16 swatches.', true); return; }
+        input.patches.push({
+          region:raw, photo:input.side, photo_id:current()?.id || input.first,
+          cards:{}, ticks:{},
+        });
+      }
     } else if (tool.draw === 'bow' && modeValue === 'point') {
       if (input.endpoints.length >= 2) input.endpoints = [];
       input.endpoints.push(raw);
@@ -184,22 +217,72 @@ export function connectLab(app) {
     return fields(options, input.values);
   }
 
+  function referenceEditor() {
+    if (input.kind !== 'shade-groups' && input.kind !== 'shade') return '';
+    const codes = input.refCodes || [];
+    const codeManager = `<div class="ref-code-row">
+        ${codes.map((code, codeIndex) => `<span class="ref-code-chip">Card #${esc(code)}
+          <button type="button" class="chip-x" data-remove-code="${codeIndex}" aria-label="Remove reference ${esc(code)}">×</button></span>`).join('')}
+        <input type="text" id="newRefCode" class="ref-code-input" placeholder="Card no." aria-label="Reference card number to add">
+        ${button('Add card no.', 'add-ref-code', 'quiet compact')}
+      </div>`;
+    const rows = input.patches.map((patch, patchIndex) => {
+      const photo = app.data?.photos.find((item) => item.id === (patch.photo_id || input.first));
+      const cells = codes.map((code) => {
+        const hasBox = Array.isArray(patch.cards?.[code]);
+        const ticked = patch.ticks?.[code] !== false && hasBox;
+        const armed = input.cardTarget?.patchIndex === patchIndex && String(input.cardTarget.code) === String(code);
+        return `<div class="ref-card-cell ${armed ? 'armed' : ''}">
+          <label class="ref-tick" title="This card is clear and usable for this swatch">
+            <input type="checkbox" data-tick-patch="${patchIndex}" data-tick-code="${esc(code)}" ${ticked ? 'checked' : ''} ${hasBox ? '' : 'disabled'}> Use #${esc(code)}
+          </label>
+          <button type="button" class="button compact ${armed ? 'primary' : hasBox ? 'secondary' : 'quiet'}"
+            data-card-patch="${patchIndex}" data-card-code="${esc(code)}">
+            ${armed ? 'Draw on photo…' : hasBox ? `Re-box #${esc(code)} ✓` : `Box #${esc(code)}`}
+          </button>
+          ${hasBox ? button('×', `clear-card-${patchIndex}-${code}`, 'quiet compact') : ''}
+        </div>`;
+      }).join('');
+      return `<div class="ref-patch-row">
+        <div class="ref-patch-head">
+          <input type="text" data-patch-label="${patchIndex}" value="${esc(patch.label || '')}" placeholder="Swatch ${patchIndex + 1}" aria-label="Swatch label">
+          <span class="mini-text">${esc(photo?.label || 'Current photo')}</span>
+          ${button('Show photo', `view-patch-${patchIndex}`, 'quiet compact')}
+        </div>
+        <div class="ref-card-grid">${cells || '<span class="mini-text">Add a card number to tick usable references.</span>'}</div>
+      </div>`;
+    }).join('');
+    return `<div class="reference-editor">
+      <div class="section-heading"><h3>Reference-card evidence</h3></div>
+      <p class="mini-hint">Add the printed card numbers, box each same-number card in that swatch’s own photo, and tick the cards that came out clear enough to use.</p>
+      ${codeManager}
+      <div id="adoptedBanner" class="adopted-banner"></div>
+      ${rows || '<p class="mini-text">Draw a swatch box on the photo to begin.</p>'}
+    </div>`;
+  }
+
   function renderForm() {
     const panel = el('toolForm');
     const tool = tools[input.kind];
     const primary = input.kind === 'ruler' ? 'Save ruler' : input.kind === 'defect' ? 'Mark defect' : input.kind === 'loupe' ? 'Read pixel' : 'Run inspection';
     const canSample = Boolean(app.demoPreset(input.kind));
     const disabled = input.first ? '' : 'disabled';
+    const checkButton = (input.kind === 'shade' || input.kind === 'shade-groups')
+      ? button('Check next swatch vs adopted groups', 'check-incoming', 'secondary compact') : '';
     panel.innerHTML = `<form id="inspectionForm">${optionLayout(tool)}${formSettings(tool)}
+      ${referenceEditor()}
       <p class="mini-hint">${esc(tool.hint)}</p><p class="status-line" id="selectionStatus">${esc(status())}</p>
       <div class="actions">
        <button class="button primary" type="submit" ${disabled}>${primary}</button>
+       ${checkButton}
        ${input.kind === 'ruler' ? button('Add segment','ruler-segment') : ''}
        ${canSample ? button('Use sample marks','demo-capture') : ''}
       </div></form>`;
     const form = activeForm();
     form.onsubmit = act(() => executeTool(false));
     form.oninput = () => { input.values = collect(form); };
+    wireReferenceEditor(form);
+    paintAdoptionBanner();
     if (form.elements.other_id) form.elements.other_id.onchange = () => {
       input.values = collect(form);
       input.second = input.values.other_id || null;
@@ -229,8 +312,146 @@ export function connectLab(app) {
         render();
       } else if (kind === 'demo-capture') {
         demoMarks();
+      } else if (kind === 'check-incoming') {
+        checkIncoming().catch((error) => notice(error.message, true));
+      } else if (kind === 'add-ref-code') {
+        const field = el('newRefCode');
+        const code = String(field?.value || '').trim();
+        if (!code) throw new Error('Enter the printed reference-card number.');
+        input.refCodes = input.refCodes || [];
+        if (!input.refCodes.includes(code)) input.refCodes.push(code);
+        render();
+      } else if (kind.startsWith('clear-card-')) {
+        const rest = kind.slice('clear-card-'.length);
+        const dash = rest.indexOf('-');
+        const patchIndex = Number(rest.slice(0, dash));
+        const code = rest.slice(dash + 1);
+        const patch = input.patches[patchIndex];
+        if (patch) { delete patch.cards?.[code]; delete patch.ticks?.[code]; }
+        render();
+      } else if (kind.startsWith('view-patch-')) {
+        const patch = input.patches[Number(kind.slice('view-patch-'.length))];
+        if (patch?.photo_id) { input.first = patch.photo_id; input.side = 'first'; render(); }
       }
     });
+  }
+
+  function wireReferenceEditor(form) {
+    if (input.kind !== 'shade-groups' && input.kind !== 'shade') return;
+    form.querySelectorAll('[data-remove-code]').forEach((node) => {
+      node.onclick = () => {
+        const index = Number(node.dataset.removeCode);
+        const removed = input.refCodes[index];
+        input.refCodes.splice(index, 1);
+        for (const patch of input.patches) {
+          delete patch.cards?.[removed];
+          delete patch.ticks?.[removed];
+        }
+        render();
+      };
+    });
+    form.querySelectorAll('[data-card-patch]').forEach((node) => {
+      node.onclick = () => {
+        const patchIndex = Number(node.dataset.cardPatch);
+        const code = node.dataset.cardCode;
+        const patch = input.patches[patchIndex];
+        if (!patch) return;
+        input.cardTarget = {patchIndex, code};
+        if (patch.photo_id && patch.photo_id !== input.first) {
+          input.first = patch.photo_id;
+          input.side = 'first';
+        }
+        notice(`Drag the box for reference card #${code} on this photo.`);
+        render();
+      };
+    });
+    form.querySelectorAll('[data-tick-patch]').forEach((node) => {
+      node.onchange = () => {
+        const patch = input.patches[Number(node.dataset.tickPatch)];
+        if (!patch) return;
+        patch.ticks = patch.ticks || {};
+        patch.ticks[node.dataset.tickCode] = node.checked;
+      };
+    });
+    form.querySelectorAll('[data-patch-label]').forEach((node) => {
+      node.oninput = () => {
+        const patch = input.patches[Number(node.dataset.patchLabel)];
+        if (patch) patch.label = node.value;
+      };
+    });
+  }
+
+  function paintAdoptionBanner() {
+    const host = el('adoptedBanner');
+    if (!host) return;
+    const adoption = input.adoption;
+    if (!adoption) {
+      host.innerHTML = '<p class="mini-text">No adopted Shade groups plan on this roll yet.</p>';
+      return;
+    }
+    const groups = adoption.groups || [];
+    host.innerHTML = `<p class="status-line"><b>Adopted ${esc(adoption.strategy || '')} plan</b>
+      · ΔE limit ${show(adoption.tolerance)} · ${groups.length} group(s)</p>
+      <div class="adopted-groups">${groups.map((group) =>
+        `<span class="adopted-chip">G${esc(group.index)} · card #${esc(group.reference_code)} · ${(group.members || []).length} swatch(es) · worst ${show(group.diameter)}</span>`).join('')}</div>
+      ${input.kind === 'shade' ? '<p class="mini-hint">Draw the incoming swatch (and its adopted-number card), then “Check next swatch vs adopted groups”.</p>' : ''}`;
+  }
+
+  let adoptionSerial = 0;
+  async function refreshAdoptionBanner() {
+    if (!app.data || !['shade', 'shade-groups'].includes(input.kind)) return;
+    const serial = ++adoptionSerial;
+    try {
+      const data = await api(app.path('/shade-groups/adopted'));
+      if (serial !== adoptionSerial) return;
+      input.adoption = data.adoption ? {...data.adoption, id:data.id} : null;
+      paintAdoptionBanner();
+    } catch { /* adoption is optional */ }
+  }
+
+  async function adoptCurrent(strategy) {
+    const data = requestData();
+    if (!data) return;
+    const adopted = await api(app.path('/shade-groups/adopt'), 'POST', {...data, strategy});
+    input.adoption = adopted.adoption ? {...adopted.adoption, id:adopted.id} : adopted;
+    paintAdoptionBanner();
+    await app.refresh(false);
+    notice(`Adopted the ${strategy} Shade groups plan.`);
+  }
+
+  async function checkIncoming() {
+    if (!input.patches.length) throw new Error('Draw the incoming swatch box first.');
+    if (!input.adoption) {
+      try {
+        const current = await api(app.path('/shade-groups/adopted'));
+        input.adoption = current.adoption ? {...current.adoption, id:current.id} : null;
+      } catch { /* handle below */ }
+    }
+    if (!input.adoption) throw new Error('Adopt a Shade groups plan before checking the next swatch.');
+    const full = requestData();
+    const patch = input.patches[input.patches.length - 1];
+    const codes = input.refCodes || [];
+    const references = codes
+      .filter((code) => Array.isArray(patch.cards?.[code]) && patch.ticks?.[code] !== false)
+      .map((code) => ({code, region:patch.cards[code], photo_id:patch.photo_id || input.first}));
+    const body = {
+      adoption_id: input.adoption.id,
+      tolerance: full.tolerance,
+      photo_id: patch.photo_id || input.first,
+      candidate: {
+        label: patch.label || 'Incoming sample',
+        region: patch.region,
+        photo_id: patch.photo_id || input.first,
+        references,
+        eligible_references: references.map((item) => item.code),
+      },
+    };
+    const result = await api(app.path('/shade-groups/check'), 'POST', body);
+    input.checkResult = result;
+    input.result = result;
+    input.saved = null;
+    renderResult();
+    notice(`Incoming swatch: ${result.status}.`);
   }
 
   function addRuler(strict = true) {
@@ -261,7 +482,7 @@ export function connectLab(app) {
     input.points = {first:points || [], second:second_points || []};
     input.endpoints = left_point && right_point ? [left_point, right_point] : [];
     input.pairs = pairs || [];
-    input.patches = patches || [];
+    input.patches = (patches || []).map((patch) => ({cards:{}, ticks:{}, ...patch}));
     input.values = values;
     render();
   }
@@ -279,7 +500,29 @@ export function connectLab(app) {
     if (input.points.first.length) data.points = input.points.first;
     if (input.points.second.length) data.second_points = input.points.second;
     if (input.pairs.length) data.pairs = input.pairs;
-    if (input.patches.length) data.patches = input.patches;
+    if (input.patches.length) {
+      data.patches = input.patches.map((patch, index) => {
+        const codes = input.refCodes || [];
+        const boxed = codes.filter((code) => Array.isArray(patch.cards?.[code]));
+        const ticked = boxed.filter((code) => patch.ticks?.[code] !== false);
+        const payload = {
+          region: patch.region,
+          photo: patch.photo || 'first',
+          photo_id: patch.photo_id || input.first,
+          label: patch.label || `Swatch ${index + 1}`,
+        };
+        // Only send card evidence when the user actually boxed a card, so an
+        // ordinary Shade groups run keeps the legacy pairwise grouping.
+        if (boxed.length) {
+          payload.references = boxed.map((code) => ({
+            code, region: patch.cards[code], photo: patch.photo || 'first',
+            photo_id: patch.photo_id || input.first,
+          }));
+          payload.eligible_references = ticked;
+        }
+        return payload;
+      });
+    }
     if (input.endpoints.length === 2) [data.left_point,data.right_point] = input.endpoints;
     if (input.point) data.point = input.point;
     return data;
@@ -331,6 +574,61 @@ export function connectLab(app) {
     render();
   }
 
+  function shadePlanBlock(result) {
+    if (input.kind !== 'shade-groups' || !result.plans) return '';
+    const plans = Array.isArray(result.plans) ? result.plans : (result.plan_options || []);
+    const cards = plans.map((plan) => {
+      const title = plan.strategy === 'tight' ? 'Tight worst-difference version' : 'One big shippable group';
+      const groups = (plan.groups || []).map((group) => `<li>
+          <b>G${esc(group.index)}</b> · card #${esc(group.reference_code ?? '—')} ·
+          ${(group.members || []).map((name) => esc(name)).join(', ')}
+          <span class="mini-text">worst ΔE ${show(group.diameter)}</span></li>`).join('');
+      return `<article class="plan-card ${esc(plan.strategy)}">
+        <header><h4>${esc(title)}</h4>
+          <span class="pill">${esc(plan.group_count)} groups · largest ${esc(plan.largest_group)} · worst ${show(plan.worst_diameter)}</span>
+        </header>
+        <ul class="plan-groups">${groups}</ul>
+        <div class="actions">${button(`Adopt ${plan.strategy} plan`, `adopt-${plan.strategy}`, 'primary compact')}</div>
+      </article>`;
+    }).join('');
+    return `<details open class="shade-plans"><summary>Reference-evidenced plans (same group count)</summary>
+      <div class="plan-grid">${cards}</div>
+      <p class="mini-hint">A group only joins swatches sharing one ticked, photographed card number, with every corrected pairwise ΔE00 inside the limit.</p>
+    </details>`;
+  }
+
+  function shadeCheckBlock(result) {
+    if (!result.groups || result.approved_groups_changed === undefined) return '';
+    const bilingual = result.status === 'pending' ? 'Pending · 待定 — passes every adopted group'
+      : result.status === 'separate' ? 'Separate · 单列 — passes no adopted group'
+      : `Matched — fits group ${(result.passing_groups || []).join(', ')}`;
+    const rows = result.groups.map((group) => [
+      `G${esc(group.index)} · #${esc(group.reference_code ?? '—')}`,
+      group.eligible_reference === false ? badge('no card evidence')
+        : `${show(group.worst_delta_e)} / ${show(result.limit)}`,
+      badge(group.passed ? 'within' : 'outside'),
+      (group.member_checks || []).map((check) =>
+        `<span class="mini-text">${esc(check.member)} ${show(check.delta_e)}${check.within ? ' ✓' : ' ✗'}</span>`).join('<br>'),
+    ]);
+    return `<div class="shade-check-result">
+      <h4 class="status-${esc(result.status)}">${esc(bilingual)}</h4>
+      <p class="mini-hint">${esc(result.message || '')} Approved batches were not modified.</p>
+      ${table(['Adopted group', 'Worst ΔE vs all samples', 'Verdict', 'Member checks'], rows)}
+    </div>`;
+  }
+
+  function shadeLegacyGroups(result) {
+    if (!Array.isArray(result.groups) || !result.groups.length || result.plans) return '';
+    const rows = result.groups.map((group) => [
+      esc(group.reference ?? ''),
+      (group.members || []).map((name) => esc(name)).join(', '),
+      (group.swatches || []).map((n) => `#${n}`).join(' '),
+      show(group.diameter),
+    ]);
+    return `<details open class="shade-plans"><summary>Compatible shade groups</summary>
+      ${table(['Reference', 'Members', 'Swatches', 'Diameter'], rows)}</details>`;
+  }
+
   function additional(result) {
     if (input.kind === 'anomaly' && result.components?.length) {
       const nodes = result.components.slice(0, 6).map((item) => [
@@ -339,6 +637,14 @@ export function connectLab(app) {
       ]);
       return `<details open><summary>Contrast candidates</summary>${table(['#','Area (px²)','Contrast',''],nodes)}</details>`;
     }
+    if (result.approved_groups_changed === false) return shadeCheckBlock(result);
+    if (input.kind === 'shade-groups') {
+      return shadePlanBlock(result) + shadeLegacyGroups(result) + shadeComparisons(result);
+    }
+    return shadeComparisons(result);
+  }
+
+  function shadeComparisons(result) {
     if (result.comparisons) {
       return `<details open><summary>Compared swatches</summary>${table(['Swatch','ΔE00','Read'], result.comparisons.map((item) =>
         [esc(item.label),show(item.delta_e),badge(item.verdict)]))}</details>`;
@@ -348,6 +654,10 @@ export function connectLab(app) {
 
   function resultActions() {
     if (input.kind === 'loupe') return '';
+    if (input.result?.approved_groups_changed === false) {
+      return button('Open Shade groups', 'goto-shade-groups', 'secondary compact')
+        + button('Re-check', 'recheck-incoming', 'primary compact');
+    }
     if (!input.saved) return button('Save inspection','save','primary compact');
     const id = input.saved.id;
     const base = app.path(`/measurement/${id}`);
@@ -379,6 +689,11 @@ export function connectLab(app) {
       if (kind === 'extra-image') return extraImage();
       if (kind === 'lookup') return lookupDialog();
       if (kind === 'delete-measure') return deleteDialog();
+      if (kind === 'goto-shade-groups') return selectTool('shade-groups');
+      if (kind === 'recheck-incoming') return checkIncoming();
+      if (kind === 'adopt-shipping' || kind === 'adopt-tight') {
+        return adoptCurrent(kind.slice('adopt-'.length));
+      }
       if (kind.startsWith('register-candidate-')) return candidateDialog(Number(kind.slice(19)));
     });
   }
@@ -474,7 +789,24 @@ export function connectLab(app) {
     if (data.second_region) input.regions['second-sample'] = data.second_region;
     input.points = {first:data.points || [], second:data.second_points || []};
     input.pairs = data.pairs || [];
-    input.patches = data.patches || [];
+    input.patches = (data.patches || []).map((patch) => ({cards:{}, ticks:{}, ...patch}));
+    const restoredCodes = new Set(input.refCodes || []);
+    for (const patch of input.patches) {
+      for (const ref of patch.references || []) {
+        if (ref.code !== undefined) {
+          restoredCodes.add(String(ref.code));
+          if (Array.isArray(ref.region) && !patch.cards?.[ref.code]) {
+            patch.cards = patch.cards || {};
+            patch.cards[ref.code] = ref.region;
+            patch.ticks = patch.ticks || {};
+            patch.ticks[ref.code] = true;
+          }
+        }
+      }
+      for (const code of patch.eligible_references || []) restoredCodes.add(String(code));
+    }
+    if (restoredCodes.size) input.refCodes = Array.from(restoredCodes);
+    input.adoption = entry.result?.adoption ? {...entry.result.adoption, id:entry.id} : null;
     render();
   }
 
@@ -504,7 +836,12 @@ export function connectLab(app) {
         <span><b>${esc(item.label)}</b><small>${esc(fmt(item.origin_mm))} mm · ${esc(item.lane || item.capture)}</small></span></button>`).join('') ||
       '<p class="mini-text">No photos on this roll.</p>';
     el('photoList').querySelectorAll('[data-photo]').forEach((node) => {
-      node.addEventListener('click', () => focus(node.dataset.photo));
+      node.addEventListener('click', () => {
+        // Shade batches collect one swatch per original photo, so switching
+        // photographs must keep the boxes already drawn on the other photos.
+        const keepMarks = ['shade', 'shade-groups'].includes(input.kind);
+        focus(node.dataset.photo, keepMarks);
+      });
     });
     el('photoName').textContent = photo?.label || 'Choose a photograph';
     el('photoTag').textContent = input.side === 'second' ? 'Second photograph' : 'Original photograph';
@@ -523,6 +860,7 @@ export function connectLab(app) {
     renderSaved();
     displayMarks();
     renderResult();
+    refreshAdoptionBanner();
   }
 
   el('clearMarks')?.addEventListener('click', () => { resetMarks(); render(); });

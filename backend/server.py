@@ -15,8 +15,9 @@ from .cutroom import create_ticket, issue_sheet, propose_cuts, revise_ticket, st
 from .cutproof import calculate_witness, cut_image, cut_read_at
 from .db import (
     Database, add_roll, delete_measurement, get_calibration, get_defect, get_measurement,
-    get_photo, get_proof, get_roll, history_since, list_defects, list_measurements,
-    list_photos, list_proofs, list_tickets, roll_listing, set_roll_archived, update_roll,
+    get_photo, get_proof, get_roll, get_shade_adoption, history_since, latest_shade_adoption,
+    list_defects, list_measurements, list_photos, list_proofs, list_tickets, roll_listing,
+    save_shade_adoption, set_roll_archived, update_roll,
     save_measurement,
 )
 from .defects import anomaly_scan, defect_crop, defect_state, nearby_defects, register_defect
@@ -34,7 +35,10 @@ from .quality import quality_csv, quality_report
 from .rectification import rectify_image, rectify_point, swatch_perspective
 from .registration import placement_image, registration, source_points
 from .samples import sample_plan, sample_preview
-from .shade import group_shades, shade_review
+from .shade import (
+    adopted_shade_measurement, candidate_from_request, group_shades, shade_check_review, shade_review,
+)
+from .shadeplan import check_candidate, freeze_adoption, plan_from_request
 from .splice import splice_check
 from .surface import surface_map, surface_scan
 from .values import ClientError, bounded_integer, bounded_number, mapping, required_text
@@ -53,6 +57,12 @@ TOOLS = {
     'trace': ('Point trace', False, lambda ctx: physical_points(ctx.photo, ctx.request, ctx.scale)),
     'shade': ('Shade comparison', 'optional', lambda ctx: shade_review(ctx.store, ctx.photo, ctx.other, ctx.request)),
     'shade-groups': ('Shade groups', 'optional', lambda ctx: group_shades(ctx.store, ctx.photo, ctx.other, ctx.request)),
+    'shade-check': ('Shade admission check', 'optional', lambda ctx: shade_check_review(ctx.store, ctx.photo, ctx.other, ctx.request, roll=ctx.roll)),
+    'shade-match': ('Shade admission check', 'optional', lambda ctx: shade_check_review(ctx.store, ctx.photo, ctx.other, ctx.request, roll=ctx.roll)),
+    'shade-admit': ('Shade admission check', 'optional', lambda ctx: shade_check_review(ctx.store, ctx.photo, ctx.other, ctx.request, roll=ctx.roll)),
+    'shade-admission': ('Shade admission check', 'optional', lambda ctx: shade_check_review(ctx.store, ctx.photo, ctx.other, ctx.request, roll=ctx.roll)),
+    'shade-incoming': ('Incoming shade check', 'optional', lambda ctx: shade_check_review(ctx.store, ctx.photo, ctx.other, ctx.request, roll=ctx.roll)),
+    'shade-recheck': ('Shade recheck', 'optional', lambda ctx: shade_check_review(ctx.store, ctx.photo, ctx.other, ctx.request, roll=ctx.roll)),
     'registration': ('Align photos', True, lambda ctx: registration(
         ctx.store, ctx.photo, ctx.other, ctx.request, ctx.scale, ctx.other_scale
     )),
@@ -71,6 +81,17 @@ TOOLS = {
 }
 
 
+PURE_SHADE_KINDS = {
+    'shade-groups', 'shade-check', 'shade-match', 'shade-admit',
+    'shade-admission', 'shade-incoming', 'shade-recheck',
+}
+
+
+def _pure_shade_payload(data):
+    return any(data.get(key) is not None for key in ('samples', 'readings', 'distance_matrix', 'lab')) \
+        or (isinstance(data.get('candidate'), dict) and data['candidate'].get('lab') is not None)
+
+
 class Inspection:
     def __init__(self, store, db, roll, kind, data):
         if kind not in TOOLS:
@@ -79,26 +100,32 @@ class Inspection:
         self.roll = roll
         self.kind = kind
         self.request = data
-        self.photo = get_photo(db, required_text(data.get('photo_id'), 'Photograph ID', 40), roll['id'])
+        photo_id = data.get('photo_id')
+        if not photo_id and kind in PURE_SHADE_KINDS and _pure_shade_payload(data):
+            self.photo = None
+        else:
+            self.photo = get_photo(db, required_text(photo_id, 'Photograph ID', 40), roll['id'])
         second = data.get('other_id') if TOOLS[kind][1] else None
         self.other = get_photo(db, required_text(second, 'Second photo ID', 40), roll['id']) if second else None
-        if self.other and self.photo['id'] == self.other['id']:
+        if self.other and self.photo and self.photo['id'] == self.other['id']:
             raise ClientError('Select two different photos for a paired inspection.')
         if TOOLS[kind][1] is True and self.other is None:
             raise ClientError('Choose the second photo for this inspection.')
-        self.scale = get_calibration(db, self.photo['id'])
+        self.scale = get_calibration(db, self.photo['id']) if self.photo else None
         self.other_scale = get_calibration(db, self.other['id']) if self.other else None
 
     def calculate(self):
         result = TOOLS[self.kind][2](self)
         result['kind'] = self.kind
-        result['source'] = [{
-            'photo_id': self.photo['id'],
-            'label': self.photo['label'],
-            'asset': self.photo['content_hash'],
-            'revision': self.photo['revision'],
-            'ruler_revision': self.scale['revision'] if self.scale else None,
-        }]
+        result['source'] = []
+        if self.photo:
+            result['source'].append({
+                'photo_id': self.photo['id'],
+                'label': self.photo['label'],
+                'asset': self.photo['content_hash'],
+                'revision': self.photo['revision'],
+                'ruler_revision': self.scale['revision'] if self.scale else None,
+            })
         if self.other:
             result['source'].append({
                 'photo_id': self.other['id'],
@@ -582,6 +609,175 @@ def evidence_routes(app, store):
         return csv_response(proof_index(proof['snapshot']), f'{proof["label"]}-index.csv')
 
 
+def shade_batch_routes(app, store):
+    def anchor_photo(db, roll_id, data):
+        photo_id = data.get('photo_id')
+        if photo_id:
+            return get_photo(db, required_text(photo_id, 'Photograph ID', 40), roll_id), (
+                get_photo(db, data['other_id'], roll_id) if data.get('other_id') else None)
+        photos = list_photos(db, roll_id)
+        if not photos:
+            return None, None
+        return get_photo(db, photos[0]['id'], roll_id), None
+
+    def compute_plan(db, roll, data):
+        if data.get('samples') is not None or data.get('readings') is not None or data.get('distance_matrix') is not None:
+            result = plan_from_request(data)
+            result['kind'] = 'shade-groups'
+            return result, None, None
+        photo, other = anchor_photo(db, roll['id'], data)
+        if photo is None:
+            raise ClientError('Provide Lab readings or import a photograph with swatch boxes.', 400)
+        if data.get('photo_id'):
+            ctx = Inspection(store, db, roll, 'shade-groups', data)
+            photo, other = ctx.photo, ctx.other
+        return group_shades(store, photo, other, data, db=db, roll=roll), photo, other
+
+    def resolve_adoption(db, roll_id, adoption_id=None):
+        record = get_shade_adoption(db, adoption_id, roll_id) if adoption_id else latest_shade_adoption(db, roll_id)
+        if record is not None:
+            return record['adoption'], record['id']
+        entry = adopted_shade_measurement(db, roll_id, adoption_id)
+        if entry is not None:
+            return entry['result']['adoption'], entry['id']
+        return None, None
+
+    @app.post('/api/rolls/<roll_id>/shade-groups/plan')
+    @transaction_endpoint(store)
+    def shade_group_plan(db, roll_id):
+        roll = get_roll(db, roll_id)
+        data = read_object()
+        result, _, _ = compute_plan(db, roll, data)
+        return jsonify(result)
+
+    @app.post('/api/rolls/<roll_id>/shade-groups/adopt')
+    @transaction_endpoint(store, write=True)
+    def shade_group_adopt(db, roll_id):
+        roll = get_roll(db, roll_id, editable=True)
+        data = read_object()
+        source_id = data.get('measurement_id', data.get('source_id'))
+        measurement_id = None
+        photo = other = None
+        if isinstance(data.get('adoption'), dict) and data['adoption'].get('groups'):
+            adoption = data['adoption']
+            adoption.setdefault('tolerance', data.get('tolerance', 2.0))
+            result = data.get('plan') if isinstance(data.get('plan'), dict) else {'adoption': adoption}
+            result['adoption'] = adoption
+        elif isinstance(data.get('plan'), dict) and data['plan'].get('groups'):
+            result = dict(data['plan'])
+            result.setdefault('tolerance', data.get('tolerance', result.get('tolerance', 2.0)))
+            if data.get('reference_targets') is not None:
+                result['reference_targets'] = data['reference_targets']
+            adoption = freeze_adoption(result, data.get('strategy', result.get('strategy', 'shipping')))
+            result['adoption'] = adoption
+        elif data.get('groups') and (data.get('reference_targets') is not None or data.get('targets') is not None
+                                     or data.get('plan_shape')):
+            result = data
+            adoption = freeze_adoption(result, data.get('strategy', data.get('adopt_strategy', 'shipping')))
+            result['adoption'] = adoption
+        elif source_id and not data.get('samples'):
+            entry = get_measurement(db, source_id, roll_id, 'shade-groups')
+            result = entry['result']
+            strategy = data.get('strategy', data.get('adopt_strategy'))
+            if strategy is None and result.get('adoption'):
+                strategy = result['adoption'].get('strategy')
+            adoption = freeze_adoption(result, strategy or data.get('plan') or 'shipping')
+            photo = get_photo(db, entry['photo_id'], roll_id)
+            other = get_photo(db, entry['other_id'], roll_id) if entry['other_id'] else None
+        else:
+            result, photo, other = compute_plan(db, roll, data)
+            chosen_plan = data.get('plan') if isinstance(data.get('plan'), str) else None
+            strategy = data.get('strategy', data.get('adopt_strategy', chosen_plan or 'shipping'))
+            adoption = freeze_adoption(result, strategy)
+        result['adoption'] = adoption
+        result['adopted_strategy'] = adoption['strategy']
+        request_data = {**data, 'adopt': True, 'adopted': True, 'strategy': adoption['strategy']}
+        if photo is not None:
+            stored = save_measurement(db, roll, photo, other, 'shade-groups', request_data, result)
+            measurement_id = stored['id']
+        record = save_shade_adoption(
+            db, roll_id, adoption['strategy'], adoption['tolerance'], result, adoption, measurement_id,
+        )
+        payload = {
+            **adoption,
+            'id': record['id'],
+            'adoption_id': record['id'],
+            'measurement_id': measurement_id,
+            'plan': result,
+            'adoption': adoption,
+            'created': record['created'],
+        }
+        return jsonify(payload), 201
+
+    @app.get('/api/rolls/<roll_id>/shade-groups/adopted')
+    @transaction_endpoint(store)
+    def shade_group_adopted(db, roll_id):
+        get_roll(db, roll_id)
+        adoption_id = request.args.get('adoption_id') or request.args.get('measurement_id')
+        adoption, record_id = resolve_adoption(db, roll_id, adoption_id)
+        if adoption is None:
+            return jsonify({'adoption': None, 'adopted': None, 'adoption_id': None,
+                            'measurement_id': None, 'id': None, 'groups': []})
+        return jsonify({'adoption': adoption, 'adopted': adoption, 'adoption_id': record_id,
+                        'measurement_id': record_id, 'id': record_id, 'groups': adoption.get('groups', [])})
+
+    @app.post('/api/rolls/<roll_id>/shade-groups/check')
+    @transaction_endpoint(store)
+    def shade_group_check(db, roll_id):
+        roll = get_roll(db, roll_id)
+        data = read_object()
+        adoption, record_id = resolve_adoption(
+            db, roll_id, data.get('adoption_id', data.get('measurement_id')),
+        )
+        if adoption is None:
+            raise ClientError('Adopt a Shade groups plan before checking the next sample.', 409)
+        tolerance = data.get('tolerance', adoption.get('tolerance'))
+        candidate_obj = data.get('candidate') if isinstance(data.get('candidate'), dict) else None
+        image_request = bool(data.get('region') or data.get('patches')
+                             or (candidate_obj and candidate_obj.get('region')))
+        if data.get('lab') is not None or (candidate_obj and candidate_obj.get('lab') is not None) \
+                or not image_request:
+            candidate = candidate_obj if candidate_obj is not None else data
+            result = check_candidate(adoption, candidate, tolerance)
+        else:
+            photo, other = anchor_photo(db, roll_id, data)
+            if photo is None:
+                raise ClientError('Provide Lab readings or a photographed incoming swatch.', 400)
+            if data.get('other_id'):
+                other = get_photo(db, data['other_id'], roll_id)
+            candidate = candidate_from_request(store, db, roll, photo, other, data)
+            result = check_candidate(adoption, candidate, tolerance)
+            if candidate.get('rect'):
+                result['overlays'] = [{'type': 'rect', 'rect': candidate['rect'],
+                                       'label': candidate.get('label', 'Incoming sample')}]
+        result['adoption_id'] = record_id
+        result['measurement_id'] = record_id
+        return jsonify(result)
+
+    # Short alias spellings of the same workflow.
+    @app.post('/api/rolls/<roll_id>/shade-groups')
+    @transaction_endpoint(store, write=True)
+    def shade_groups_collection_post(db, roll_id):
+        data = read_object()
+        if data.get('adopt') or data.get('adopted') or data.get('action') == 'adopt' \
+                or data.get('adopt_strategy') or data.get('save_as_adoption'):
+            return shade_group_adopt.__wrapped__(db, roll_id)
+        return shade_group_plan.__wrapped__(db, roll_id)
+
+    app.add_url_rule('/api/rolls/<roll_id>/shade-groups', endpoint='shade_groups_collection_get',
+                     view_func=shade_group_adopted, methods=['GET'])
+    app.add_url_rule('/api/rolls/<roll_id>/shade/adopt', endpoint='shade_adopt_alias',
+                     view_func=shade_group_adopt, methods=['POST'])
+    app.add_url_rule('/api/rolls/<roll_id>/shade/check', endpoint='shade_check_alias',
+                     view_func=shade_group_check, methods=['POST'])
+    app.add_url_rule('/api/rolls/<roll_id>/shade/adopted', endpoint='shade_adopted_alias',
+                     view_func=shade_group_adopted, methods=['GET'])
+    app.add_url_rule('/api/rolls/<roll_id>/shade-groups/adoption', endpoint='shade_adoption_alias_post',
+                     view_func=shade_group_adopt, methods=['POST'])
+    app.add_url_rule('/api/rolls/<roll_id>/shade-groups/adoption', endpoint='shade_adoption_alias_get',
+                     view_func=shade_group_adopted, methods=['GET'])
+
+
 def application(data_root=None):
     store = Database(data_root or app_data_root())
     app = Flask(__name__, static_folder=str(ROOT / 'static'), static_url_path='/static')
@@ -594,6 +790,7 @@ def application(data_root=None):
     defect_routes(app, store)
     stock_routes(app, store)
     evidence_routes(app, store)
+    shade_batch_routes(app, store)
 
     @app.get('/')
     def index():
