@@ -41,6 +41,19 @@ def safe_anchor(position, size, min_x, min_y, max_x, max_y):
     return x, y
 
 
+def draw_dashed(draw, start, end, shade, dash=7, gap=5, width=2):
+    distance = math.hypot(end[0] - start[0], end[1] - start[1])
+    if distance == 0:
+        return
+    steps = int(distance // (dash + gap)) + 1
+    for index in range(steps):
+        t0 = index * (dash + gap) / distance
+        t1 = min(1.0, (index * (dash + gap) + dash) / distance)
+        draw.line([(start[0] + (end[0] - start[0]) * t0, start[1] + (end[1] - start[1]) * t0),
+                   (start[0] + (end[0] - start[0]) * t1, start[1] + (end[1] - start[1]) * t1)],
+                  fill=shade, width=width)
+
+
 def mark_overlay(draw, mark, shade, dimensions, region, origin, text=True):
     def xy(position):
         return transformed(position, region, dimensions, origin)
@@ -57,12 +70,31 @@ def mark_overlay(draw, mark, shade, dimensions, region, origin, text=True):
         points = [xy(position) for position in mark['points']]
         if len(points) < 2:
             return
-        draw.line(points, fill=shade, width=3, joint='curve')
+        if mark.get('dashed'):
+            for start, end in zip(points, points[1:]):
+                draw_dashed(draw, start, end, shade)
+        else:
+            draw.line(points, fill=shade, width=3, joint='curve')
+        anchor = (points[0][0] + 3, points[0][1] - 19)
+    elif shape == 'polygon':
+        points = [xy(position) for position in mark['points']]
+        if len(points) < 3:
+            return
+        if mark.get('dashed'):
+            for start, end in zip(points, points[1:] + points[:1]):
+                draw_dashed(draw, start, end, shade)
+        else:
+            draw.line(points + points[:1], fill=shade, width=2, joint='curve')
         anchor = (points[0][0] + 3, points[0][1] - 19)
     elif shape == 'rect':
         x1, y1 = xy(mark['rect'][:2])
         x2, y2 = xy(mark['rect'][2:])
-        draw.rectangle([x1, y1, x2, y2], outline=shade, width=2)
+        if mark.get('dashed'):
+            corners = [(x1, y1), (x2, y1), (x2, y2), (x1, y2)]
+            for start, end in zip(corners, corners[1:] + corners[:1]):
+                draw_dashed(draw, start, end, shade)
+        else:
+            draw.rectangle([x1, y1, x2, y2], outline=shade, width=2)
         anchor = (x1 + 4, max(origin[1], y1 - 18))
     else:
         return
@@ -115,6 +147,8 @@ def annotated_figure(store, photo, entry, pad='sample', labels='1', maximum=1400
     overlay = ImageDraw.Draw(mark_canvas)
     names = {}
     for item in result.get('overlays', [])[:240]:
+        if item.get('side', 'first') != 'first':
+            continue
         group = item.get('label', item['type'])
         palette_index = names.setdefault(group, len(names)) % len(PALETTE)
         mark_overlay(overlay, item, PALETTE[palette_index], mark_canvas, roi, (0, 0), labels == '1')

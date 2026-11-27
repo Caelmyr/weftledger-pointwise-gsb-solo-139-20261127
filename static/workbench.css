@@ -133,6 +133,14 @@ p { line-height: 1.46; }
 .metric b { display: block; font-size: 15px; margin-top: 3px; overflow-wrap: anywhere; font-weight: 720; }
 .tool-warnings { padding-left: 18px; color: #6b6455; margin: 9px 0; font-size: 10px; }
 .tool-warnings li { margin-bottom: 4px; }
+.plan-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 8px 0; }
+.plan-card { border: 1px solid #d3ddce; border-radius: 8px; padding: 9px; background: #f7f9f1; min-width: 0; }
+.plan-card.active { border-color: #7f9d68; box-shadow: inset 0 0 0 1px #8aa674; background: #eef4e2; }
+.plan-card header { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; margin-bottom: 7px; }
+.plan-card .metrics { gap: 4px; }
+.plan-card .metric { min-height: 42px; padding: 5px 6px; }
+.pill.held, .pill.broken { color: #765d2e; background: #f2e7bc; }
+.pill.complete, .pill.ready { color: #385845; background: #dce9cd; }
 .saved-box { margin-top: 12px; padding: 12px 13px; }
 .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .section-heading h3 { margin: 0; font-size: 16px; }

@@ -29,6 +29,7 @@ export function photoViewer(onCapture) {
     context.strokeStyle = color;
     context.fillStyle = color;
     context.lineWidth = 1.5;
+    context.setLineDash(mark.dashed ? [5, 4] : []);
     context.font = '10px ui-monospace, monospace';
     let origin;
     if (mark.type === 'rect') {
@@ -47,7 +48,15 @@ export function photoViewer(onCapture) {
       context.moveTo(...origin);
       mark.points.slice(1).forEach((position) => context.lineTo(...xy(position)));
       context.stroke();
+    } else if (mark.type === 'polygon') {
+      origin = xy(mark.points[0]);
+      context.beginPath();
+      context.moveTo(...origin);
+      mark.points.slice(1).forEach((position) => context.lineTo(...xy(position)));
+      context.closePath();
+      context.stroke();
     }
+    context.setLineDash([]);
     if (origin && mark.label && label) {
       context.strokeStyle = '#182c23';
       context.lineWidth = 2.5;

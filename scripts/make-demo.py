@@ -107,11 +107,19 @@ def wear(source):
     sample = source.crop((178, 140, 628, 460))
     sample.save(DESTINATION / 'wear-before.png', optimize=True)
     array = np.asarray(sample).astype(float)
-    y, x = np.indices(array.shape[:2])
+    # The rubbing specimen shifts slightly between exposures. Rebuild the
+    # after-treatment photo from the same cloth displaced by a few pixels so
+    # the cell correspondence has a real offset to recover.
+    height, width = array.shape[:2]
+    yy, xx = np.indices((height, width))
+    source_x = np.clip(xx - 6, 0, width - 1)
+    source_y = np.clip(yy - 4, 0, height - 1)
+    moved = array[source_y, source_x]
+    y, x = np.indices(moved.shape[:2])
     patch = np.clip(1 - ((x - 232) / 121) ** 2 - ((y - 163) / 83) ** 2, 0, 1)
-    blur = gaussian_filter(array, sigma=(2.0, 2.0, 0))
+    blur = gaussian_filter(moved, sigma=(2.0, 2.0, 0))
     patch = np.tile(patch[..., None], (1, 1, 3))
-    mixed = (1 - patch) * array + (blur + 24) * patch
+    mixed = (1 - patch) * moved + (blur + 24) * patch
     mix = Image.fromarray(np.uint8(np.clip(mixed, 0, 255)))
     mix.save(DESTINATION / 'wear-after.png', optimize=True)
 
@@ -145,9 +153,11 @@ def metadata():
             'shade-groups': {'photo':0, 'patches':[{'region':[61,78,135,122],'label':'Outer face'}, {'region':[203,78,281,122],'label':'Centre face'}, {'region':[532,82,601,126],'label':'Inner face'}]},
             'registration': {'photo':0, 'second':1, 'pairs':[{'first':[174,380],'second':[162,30]},{'first':[410,450],'second':[398,100]},{'first':[621,480],'second':[609,130]}], 'refine_px':8},
             'abrasion': {'photo':3, 'second':4, 'region':[34,34,417,286], 'second_region':[34,34,417,286],
-                         'reference_region':[9,11,82,78], 'second_reference':[9,11,82,78]},
-            'shrink': {'photo':3, 'second':4, 'points':[[44,31],[405,31],[405,278],[44,278]],
-                       'second_points':[[47,34],[401,34],[401,273],[47,273]]},
+                         'reference_region':[9,11,82,78], 'second_reference':[9,11,82,78],
+                         'grid_cols':4, 'grid_rows':4},
+            'shrink': {'photo':3, 'second':4, 'method':'evidence-lines',
+                       'region':[40,38,408,272], 'second_region':[40,38,408,272],
+                       'grid_cols':3, 'grid_rows':3, 'policy':'firm'},
             'motif-match': {'photo':0, 'second':1, 'region':[83,92,470,158],
                             'second_region':[71,60,458,355]},
             'surface': {'photo':2, 'region':[55,278,704,498]},

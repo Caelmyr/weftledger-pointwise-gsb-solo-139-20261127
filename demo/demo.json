@@ -318,47 +318,29 @@
         11,
         82,
         78
-      ]
+      ],
+      "grid_cols": 4,
+      "grid_rows": 4
     },
     "shrink": {
       "photo": 3,
       "second": 4,
-      "points": [
-        [
-          44,
-          31
-        ],
-        [
-          405,
-          31
-        ],
-        [
-          405,
-          278
-        ],
-        [
-          44,
-          278
-        ]
+      "method": "evidence-lines",
+      "region": [
+        40,
+        38,
+        408,
+        272
       ],
-      "second_points": [
-        [
-          47,
-          34
-        ],
-        [
-          401,
-          34
-        ],
-        [
-          401,
-          273
-        ],
-        [
-          47,
-          273
-        ]
-      ]
+      "second_region": [
+        40,
+        38,
+        408,
+        272
+      ],
+      "grid_cols": 3,
+      "grid_rows": 3,
+      "policy": "firm"
     },
     "motif-match": {
       "photo": 0,

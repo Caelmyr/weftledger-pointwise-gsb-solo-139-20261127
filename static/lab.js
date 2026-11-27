@@ -13,7 +13,7 @@ export function connectLab(app) {
     category: 'Measure', kind: 'density', first: null, second: null, side: 'first', capture: 'sample',
     points: {first:[], second:[]}, regions: {}, patches: [], pairs: [], pendingPair: null,
     ruler: [], values: {}, result: null, saved: null, range: '', point: null, endpoints: [],
-    extra: {}, calibrations: {}, revision: 0,
+    extra: {}, calibrations: {}, revision: 0, handoff: null,
   };
 
   const viewer = photoViewer((raw, mode) => handleDraw(raw, mode));
@@ -55,17 +55,29 @@ export function connectLab(app) {
   function selectTool(kind, keepPhoto = true) {
     if (!tools[kind]) return;
     const [category] = Object.entries(groups).find(([, entries]) => entries.includes(kind));
+    const handoff = input.handoff;
     input.category = category;
     input.kind = kind;
     input.side = 'first';
     input.values = {};
     resetMarks();
+    if (handoff && kind === handoff.kind) {
+      input.handoff = null;
+      if (handoff.second) input.second = handoff.second;
+      if (handoff.regions) {
+        input.regions['first-sample'] = handoff.regions.region;
+        input.regions['second-sample'] = handoff.regions.second_region;
+      }
+      if (handoff.correspondence) input.extra.correspondence = handoff.correspondence;
+      if (handoff.values) input.values = handoff.values;
+    }
     if (keepPhoto) render();
   }
 
   function mode() {
     const type = tools[input.kind].draw;
     if (type === 'bow') return input.capture === 'sample' ? 'region' : 'point';
+    if (input.kind === 'shrink' && input.values.method === 'corners') return 'point';
     return ['points','single','pairs'].includes(type) ? 'point' : 'region';
   }
 
@@ -73,7 +85,7 @@ export function connectLab(app) {
     if (!input.result || !photo) return [];
     const sources = input.result.source || [];
     if (sources.length && sources[0].photo_id !== photo.id) return [];
-    return input.result.overlays || [];
+    return (input.result.overlays || []).filter((mark) => (mark.side || 'first') === input.side);
   }
 
   function displayMarks() {
@@ -113,7 +125,8 @@ export function connectLab(app) {
     if (type === 'single') return input.point ? `Original ${input.point.map(fmt).join(', ')} px` : 'No point selected';
     const count = Object.keys(input.regions).length;
     if (!count) return input.kind === 'defect' ? 'No defect box selected' : 'No selection · whole photo';
-    return `${count} sample ${count === 1 ? 'box' : 'boxes'} marked`;
+    const grid = input.extra.correspondence ? ` · adopted ${input.extra.correspondence.evidenced_cells}/${input.extra.correspondence.total_cells}-cell layout` : '';
+    return `${count} sample ${count === 1 ? 'box' : 'boxes'} marked${grid}`;
   }
 
   function handleDraw(raw, modeValue) {
@@ -143,6 +156,7 @@ export function connectLab(app) {
       if (list.length >= (input.kind === 'ruler' ? 2 : 24)) list.pop();
       list.push(raw);
     } else {
+      if (['abrasion', 'shrink'].includes(input.kind)) delete input.extra.correspondence;
       input.regions[input.side + '-' + input.capture] = raw;
     }
     input.values = collect(activeForm());
@@ -200,6 +214,16 @@ export function connectLab(app) {
     const form = activeForm();
     form.onsubmit = act(() => executeTool(false));
     form.oninput = () => { input.values = collect(form); };
+    if (form.elements.method) form.elements.method.onchange = () => {
+      input.values = collect(form);
+      if (input.values.method === 'corners') {
+        delete input.extra.correspondence;
+      } else {
+        input.points = {first: [], second: []};
+      }
+      invalidate();
+      render();
+    };
     if (form.elements.other_id) form.elements.other_id.onchange = () => {
       input.values = collect(form);
       input.second = input.values.other_id || null;
@@ -208,6 +232,7 @@ export function connectLab(app) {
       delete input.regions['second-reference'];
       delete input.extra.second_region;
       delete input.extra.second_reference;
+      delete input.extra.correspondence;
       input.patches = input.patches.filter((patch) => patch.photo !== 'second');
       input.pairs = [];
       input.pendingPair = null;
@@ -282,6 +307,8 @@ export function connectLab(app) {
     if (input.patches.length) data.patches = input.patches;
     if (input.endpoints.length === 2) [data.left_point,data.right_point] = input.endpoints;
     if (input.point) data.point = input.point;
+    if (input.extra.correspondence) data.correspondence = input.extra.correspondence;
+    if (input.extra.policy) data.policy = input.extra.policy;
     return data;
   }
 
@@ -331,7 +358,55 @@ export function connectLab(app) {
     render();
   }
 
+  function abrasionPlans(result) {
+    if (!result.plans?.length) {
+      const plan = result.adopted_plan;
+      return plan ? `<details open><summary>Adopted cell layout</summary>${metricCards({
+        'Evidenced cells': `${plan.evidenced_cells} / ${plan.total_cells}`,
+        'Evidenced area (%)': Math.round(plan.evidenced_fraction * 10000) / 100,
+        'Policy': result.adopted_policy,
+      })}</details>` : '';
+    }
+    const rows = result.plans.map((entry) => {
+      const chosen = result.adopted_policy === entry.policy;
+      return `<article class="plan-card ${chosen ? 'active' : ''}">
+        <header><b>${esc(entry.label)}</b><span class="mini-text">${esc(entry.policy)}</span></header>
+        ${metricCards(entry.summary && {
+          'Evidenced cells': `${entry.summary.evidenced_cells} / ${entry.summary.total_cells}`,
+          'Evidenced area (%)': entry.summary.evidenced_area_pct,
+          'Changed within evidence (%)': entry.summary.changed_pct_of_evidence,
+          'Median texture match': entry.summary.median_match,
+        })}
+        <div class="actions after">${button(chosen ? 'Adopted' : 'Adopt this layout', 'adopt-' + entry.policy,
+          chosen ? 'secondary compact' : 'primary compact')}</div>
+      </article>`;
+    }).join('');
+    return `<details open><summary>Trial cell layouts — same cloth only, blank cells hold no evidence</summary>
+      <div class="plan-grid">${rows}</div></details>`;
+  }
+
+  function shrinkLines(result) {
+    if (!result.lines?.length || !result.directions?.length) return '';
+    const head = ['Direction', 'Line', 'Evidence', 'Before (mm)', 'After (mm)', 'Change (%)'];
+    const body = result.lines.map((line) => [
+      esc(line.direction), esc(line.position),
+      line.evidence_complete ? badge('complete') : `<span class="pill held">broken ${show(line.evidence_coverage_pct)}%</span>`,
+      show(line.before_mm), show(line.after_mm), show(line.change_pct),
+    ]);
+    const directions = result.directions.map((entry) => {
+      const broken = entry.broken_evidence_lines.length
+        ? `<br><span class="mini-text">Missing evidence: ${esc(entry.broken_evidence_lines.join('; '))}</span>` : '';
+      return `<tr><td><b>${esc(entry.direction)}</b></td><td>${entry.complete_lines} / 3 complete lines</td>
+        <td>${entry.change_pct === null ? 'not reported' : show(entry.change_pct) + ' %'}${broken}</td></tr>`;
+    }).join('');
+    return `<details open><summary>Complete measured lines only — broken directions are listed, never summed</summary>
+      ${table(head, body)}
+      <table class="record-table"><tbody>${directions}</tbody></table></details>`;
+  }
+
   function additional(result) {
+    if (input.kind === 'abrasion') return abrasionPlans(result);
+    if (input.kind === 'shrink') return shrinkLines(result);
     if (input.kind === 'anomaly' && result.components?.length) {
       const nodes = result.components.slice(0, 6).map((item) => [
         show(item.candidate), show(item.area_px), show(item.contrast_p90),
@@ -348,7 +423,11 @@ export function connectLab(app) {
 
   function resultActions() {
     if (input.kind === 'loupe') return '';
-    if (!input.saved) return button('Save inspection','save','primary compact');
+    if (!input.saved) {
+      const handoff = input.kind === 'abrasion'
+        ? button('Use layout in Swatch shrinkage', 'send-shrink', 'secondary compact') : '';
+      return handoff + button('Save inspection', 'save', 'primary compact');
+    }
     const id = input.saved.id;
     const base = app.path(`/measurement/${id}`);
     const variable = mapKinds.includes(input.kind) || input.kind === 'registration'
@@ -380,7 +459,31 @@ export function connectLab(app) {
       if (kind === 'lookup') return lookupDialog();
       if (kind === 'delete-measure') return deleteDialog();
       if (kind.startsWith('register-candidate-')) return candidateDialog(Number(kind.slice(19)));
+      if (kind.startsWith('adopt-')) return adoptPlan(kind.slice(6));
+      if (kind === 'send-shrink') return sendToShrink();
     });
+  }
+
+  function adoptPlan(policy) {
+    const entry = input.result.plans.find((item) => item.policy === policy);
+    if (!entry) return;
+    input.extra.correspondence = entry.plan;
+    input.values = collect(activeForm());
+    executeTool(false).catch((error) => notice(error.message, true));
+  }
+
+  function sendToShrink() {
+    const plan = input.result.adopted_plan;
+    if (!plan?.evidenced_cells) { notice('Adopt a cell layout before measuring shrinkage.', true); return; }
+    input.handoff = {
+      kind: 'shrink',
+      second: input.second,
+      regions: {region: input.result.first_region, second_region: input.result.second_region},
+      correspondence: plan,
+      values: {method: 'evidence-lines'},
+    };
+    selectTool('shrink');
+    notice('Correspondence carried into Swatch shrinkage evidence lines.');
   }
 
   function extraImage() {
@@ -475,6 +578,8 @@ export function connectLab(app) {
     input.points = {first:data.points || [], second:data.second_points || []};
     input.pairs = data.pairs || [];
     input.patches = data.patches || [];
+    if (data.correspondence) input.extra.correspondence = data.correspondence;
+    if (data.policy) input.extra.policy = data.policy;
     render();
   }
 

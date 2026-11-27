@@ -60,7 +60,7 @@ TOOLS = {
         ctx.store, ctx.photo, ctx.other, ctx.request, ctx.scale
     )),
     'shrink': ('Swatch shrinkage', True, lambda ctx: swatch_shrink(
-        ctx.photo, ctx.other, ctx.request, ctx.scale, ctx.other_scale
+        ctx.store, ctx.photo, ctx.other, ctx.request, ctx.scale, ctx.other_scale
     )),
     'surface': ('Surface fibres', False, lambda ctx: surface_scan(ctx.store, ctx.photo, ctx.request, ctx.scale)),
     'bow': ('Weft bow', False, lambda ctx: bow_review(ctx.store, ctx.photo, ctx.request, ctx.scale)),
