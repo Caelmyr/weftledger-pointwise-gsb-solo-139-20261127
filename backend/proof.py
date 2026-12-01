@@ -7,7 +7,10 @@ import math
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from .cutroom import safe_csv
-from .db import get_defect, get_measurement, get_photo, get_proof, get_ticket, identifier, log_event, now, pack
+from .db import (
+    get_defect, get_measurement, get_patch_lay, get_photo, get_proof, get_ticket, identifier,
+    log_event, now, pack,
+)
 from .media import crop_photo, open_photo
 from .values import ClientError, bounded_integer, item_list, required_text
 
@@ -78,17 +81,20 @@ def proof_snapshot(db, roll, request):
     measurements = [
         get_measurement(db, value, roll['id']) for value in selected_ids(request, 'measurements', 28)
     ]
+    lays = [get_patch_lay(db, value, roll['id']) for value in selected_ids(request, 'patch_lays', 28)]
     defects = [get_defect(db, value, roll['id']) for value in selected_ids(request, 'defects', 28)]
     tickets = [get_ticket(db, value, roll['id']) for value in selected_ids(request, 'tickets', 40)]
     photos = selected_ids(request, 'photos', 24)
     for measure in measurements:
         photos.extend(value for value in (measure['photo_id'], measure['other_id']) if value)
+    for lay in lays:
+        photos.extend([lay['photo_id'], lay['detail'].get('order_photo_id')])
     for defect in defects:
         photos.append(defect['photo_id'])
-    photos = [get_photo(db, value, roll['id']) for value in dict.fromkeys(photos)]
+    photos = [get_photo(db, value, roll['id']) for value in dict.fromkeys(value for value in photos if value)]
     if len(photos) > 28:
         raise ClientError('Select evidence from no more than 28 source photos.')
-    if not (measurements or defects or photos or tickets):
+    if not (measurements or defects or photos or tickets or lays):
         raise ClientError('Select at least one photo, reading, defect or cut ticket for the proof.')
     photo_refs = {
         value['id']: {'number': index, 'label': value['label'], 'content_hash': value['content_hash']}
@@ -99,6 +105,9 @@ def proof_snapshot(db, roll, request):
         item['other_number'] = photo_refs[item['other_id']]['number'] if item['other_id'] else None
     for item in defects:
         item['photo_number'] = photo_refs[item['photo_id']]['number']
+    for item in lays:
+        item['photo_number'] = photo_refs[item['photo_id']]['number']
+        item['order_photo_number'] = photo_refs[item['detail']['order_photo_id']]['number']
     snapshots = []
     for photo in photos:
         saved = dict(photo)
@@ -112,6 +121,7 @@ def proof_snapshot(db, roll, request):
         'measurements': measurements,
         'defects': defects,
         'tickets': tickets,
+        'patch_lays': lays,
         'saved_at': now(),
     }
 
@@ -126,6 +136,7 @@ def create_proof(db, roll, request):
     log_event(db, roll['id'], proof_id, 'proof-saved', {
         'label': snapshot['label'], 'photo_count': len(snapshot['photos']),
         'measurement_count': len(snapshot['measurements']),
+        'patch_lay_count': len(snapshot['patch_lays']),
     })
     return get_proof(db, proof_id, roll['id'])
 
@@ -188,15 +199,16 @@ def summary_page(snapshot, page):
     sections = [
         ('Source photographs', len(snapshot['photos'])),
         ('Saved measurements', len(snapshot['measurements'])),
+        ('Patch trial lays', len(snapshot.get('patch_lays', []))),
         ('Defect records', len(snapshot['defects'])),
         ('Cut tickets', len(snapshot['tickets'])),
     ]
-    start_y = max(980, start_y + 44)
+    start_y = max(900, start_y + 44)
     for label, count in sections:
         draw.rectangle([66, start_y, 1174, start_y + 61], fill=PAPER['green'])
         say(draw, (86, start_y + 15), label, 22)
         say(draw, (1090, start_y + 14), count, 24)
-        start_y += 78
+        start_y += 72
     return page
 
 
@@ -271,6 +283,43 @@ def defect_page(store, page, records, photos):
     return page
 
 
+def patch_lay_page(store, page, records, photos):
+    draw = ImageDraw.Draw(page)
+    for index, lay in enumerate(records):
+        x, y, r, b = grid_position(index, 435)
+        detail = lay['detail']
+        draw.rectangle([x, y, r, b], fill=PAPER['white'], outline=PAPER['rule'], width=2)
+        say(draw, (x + 15, y + 13), lay['label'], 23, width=r - x - 30)
+        say(draw, (x + 15, y + 47),
+            f'Plan {lay["plan"]} · seam P{lay["order_photo_number"]:02d} · return P{lay["photo_number"]:02d}',
+            16, PAPER['muted'], r - x - 30)
+        strips = detail.get('strips', [])
+        for line, strip in enumerate(strips[:2]):
+            say(draw, (x + 15, y + 73 + line * 22),
+                f'{strip["label"]} {strip["width_mm"]:g} x {strip["length_mm"]:g} mm', 15)
+        photo = photos[lay['photo_id']]
+        crop = detail.get('crop')
+        if crop:
+            a, c, e, g = crop
+            a, c = max(0, a), max(0, c)
+            e, g = min(photo['width'], e), min(photo['height'], g)
+            if e > a and g > c:
+                inset = crop_photo(store, photo, [a, c, e, g])
+                dx, dy, width, height = centered_paste(page, inset, [x + 12, y + 131, r - 12, b - 92])
+                sx, sy = width / (e - a), height / (g - c)
+                for strip in detail.get('return_rects', [])[:2]:
+                    rx, ry, rr, rb = strip
+                    draw.rectangle([
+                        dx + (rx - a) * sx, dy + (ry - c) * sy,
+                        dx + (rr - a) * sx, dy + (rb - c) * sy,
+                    ], outline=PAPER['ochre'], width=2)
+        say(draw, (x + 15, b - 64),
+            f'{len(strips)} strip, {detail.get("area_mm2", 0):g} mm2 against the seam', 15)
+        say(draw, (x + 15, b - 38),
+            f'Continuous marker {detail.get("coverage_pct", 0):g}% - confirmed', 15, PAPER['muted'], r - x - 30)
+    return page
+
+
 def cut_page(page, tickets):
     draw = ImageDraw.Draw(page)
     columns = [
@@ -293,6 +342,7 @@ def proof_pages(store, snapshot):
     records = {
         'Roll photographs': snapshot['photos'],
         'Measurement register': snapshot['measurements'],
+        'Patch trial lays': snapshot.get('patch_lays', []),
         'Defect evidence': snapshot['defects'],
         'Cut register': snapshot['tickets'],
     }
@@ -311,6 +361,8 @@ def proof_pages(store, snapshot):
                 photo_card(store, page, grid_position(j, 435), photo)
         elif label == 'Measurement register':
             measurement_page(page, content)
+        elif label == 'Patch trial lays':
+            patch_lay_page(store, page, content, by_photo)
         elif label == 'Defect evidence':
             defect_page(store, page, content, by_photo)
         else:
@@ -319,15 +371,19 @@ def proof_pages(store, snapshot):
 
 
 def section_counts(snapshot):
-    counts = {name: len(snapshot[name]) for name in ('photos', 'measurements', 'defects', 'tickets')}
+    keys = ('photos', 'measurements', 'patch_lays', 'defects', 'tickets')
+    counts = {name: len(snapshot.get(name, [])) for name in keys}
     states = Counter(record['state'] for record in snapshot['defects'])
     counts['defect_states'] = dict(states)
-    sizes = {'photos': 6, 'measurements': 6, 'defects': 6, 'tickets': 26}
+    sizes = {'photos': 6, 'measurements': 6, 'patch_lays': 6, 'defects': 6, 'tickets': 26}
     counts['pages'] = 1 + sum(math.ceil(counts[key] / value) for key, value in sizes.items())
     photos = defaultdict(list)
     for record in snapshot['measurements']:
         photos[record['photo_id']].append(record['label'])
     counts['readings_by_photo'] = dict(photos)
+    counts['patch_lays_by_plan'] = {
+        lay['plan']: lay['label'] for lay in snapshot.get('patch_lays', [])
+    }
     return counts
 
 
@@ -363,6 +419,18 @@ def proof_index(snapshot):
     for defect in snapshot['defects']:
         writer.writerow(['Defect', defect['id'], safe_csv(defect['label']), defect['photo_number'],
                          '', safe_csv(f'{defect["roll_start"]:g}–{defect["roll_end"]:g} mm')])
+    for lay in snapshot.get('patch_lays', []):
+        detail = lay['detail']
+        strips = ', '.join(
+            f'{strip["label"]} {strip["width_mm"]:g}×{strip["length_mm"]:g} mm '
+            f'[{strip["left_px"]:g}–{strip["right_px"]:g} px across, {strip["roll_span_mm"][0]:g}–'
+            f'{strip["roll_span_mm"][1]:g} mm along]'
+            for strip in detail.get('strips', [])
+        )
+        writer.writerow([
+            'Patch lay', lay['id'], safe_csv(lay['label']), lay['order_photo_number'],
+            lay['photo_number'], safe_csv(f'plan {lay["plan"]}: {strips}; {detail.get("coverage_pct", 0):g}% continuous marker'),
+        ])
     for cut in snapshot['tickets']:
         writer.writerow(['Cut', cut['id'], safe_csv(cut['label']), '', '',
                          safe_csv(f'{cut["start_mm"]:g}–{cut["end_mm"]:g} mm ({cut["state"]})')])

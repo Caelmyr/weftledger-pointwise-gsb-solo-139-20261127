@@ -14,10 +14,10 @@ from .comparison import abrasion_check, swatch_shrink
 from .cutroom import create_ticket, issue_sheet, propose_cuts, revise_ticket, stock_summary, transition_ticket
 from .cutproof import calculate_witness, cut_image, cut_read_at
 from .db import (
-    Database, add_roll, delete_measurement, get_calibration, get_defect, get_measurement,
-    get_photo, get_proof, get_roll, history_since, list_defects, list_measurements,
-    list_photos, list_proofs, list_tickets, roll_listing, set_roll_archived, update_roll,
-    save_measurement,
+    Database, add_roll, delete_measurement, delete_patch_lay, get_calibration, get_defect,
+    get_measurement, get_patch_lay, get_photo, get_proof, get_roll, history_since, list_defects,
+    list_measurements, list_patch_lays, list_photos, list_proofs, list_tickets, record_patch_lay,
+    roll_listing, set_roll_archived, update_roll, save_measurement,
 )
 from .defects import anomaly_scan, defect_crop, defect_state, nearby_defects, register_defect
 from .edges import usable_width
@@ -27,6 +27,7 @@ from .media import (
     MAX_BYTES, add_photo, asset_path, decode_image, delete_photo, edit_photo, image_bytes,
 )
 from .overlay import analysis_csv, annotated_figure
+from .patch import patch_check, patch_order
 from .pattern import print_compare, print_repeat
 from .profile import construct_profile, lookup_profile
 from .proof import create_proof, pdf_content, proof_index, render_page, section_counts
@@ -48,6 +49,12 @@ TOOLS = {
     'skew': ('Skew map', False, lambda ctx: skew_map(ctx.store, ctx.photo, ctx.request, ctx.scale)),
     'width': ('Usable width', False, lambda ctx: usable_width(ctx.store, ctx.photo, ctx.request, ctx.scale)),
     'splice': ('Splice gap', False, lambda ctx: splice_check(ctx.store, ctx.photo, ctx.request, ctx.scale)),
+    'splice-patch': ('Splice patch order', False, lambda ctx: patch_order(
+        ctx.store, ctx.db, ctx.photo, ctx.request, ctx.scale
+    )),
+    'splice-patch-check': ('Patch trial lay check', False, lambda ctx: patch_check(
+        ctx.store, ctx.db, ctx.photo, ctx.request, ctx.scale
+    )),
     'anomaly': ('Contrast defects', False, lambda ctx: anomaly_scan(ctx.store, ctx.photo, ctx.request, ctx.scale)),
     'pattern': ('Print repeat', False, lambda ctx: print_repeat(ctx.store, ctx.photo, ctx.request, ctx.scale)),
     'trace': ('Point trace', False, lambda ctx: physical_points(ctx.photo, ctx.request, ctx.scale)),
@@ -76,6 +83,7 @@ class Inspection:
         if kind not in TOOLS:
             raise ClientError('Choose an available inspection tool.', 404)
         self.store = store
+        self.db = db
         self.roll = roll
         self.kind = kind
         self.request = data
@@ -227,6 +235,7 @@ def catalog_routes(app, store):
             'measurements': list_measurements(db, roll_id),
             'defects': list_defects(db, roll_id),
             'tickets': list_tickets(db, roll_id),
+            'patch_lays': list_patch_lays(db, roll_id),
             'proofs': list_proofs(db, roll_id),
         })
 
@@ -316,7 +325,7 @@ def inspection_routes(app, store):
         with store.transaction() as db:
             roll = get_roll(db, roll_id)
             ctx = Inspection(store, db, roll, kind, data)
-        return jsonify(ctx.calculate())
+            return jsonify(ctx.calculate())
 
     @app.post('/api/rolls/<roll_id>/measurements/<kind>')
     def create_measurement(roll_id, kind):
@@ -324,7 +333,7 @@ def inspection_routes(app, store):
         with store.transaction() as db:
             roll = get_roll(db, roll_id, editable=True)
             ctx = Inspection(store, db, roll, kind, data)
-        result = ctx.calculate()
+            result = ctx.calculate()
         with store.transaction(write=True) as db:
             get_roll(db, roll_id, editable=True)
             ctx.require_unchanged(db)
@@ -336,6 +345,76 @@ def inspection_routes(app, store):
     def measurements(db, roll_id):
         get_roll(db, roll_id)
         return jsonify(list_measurements(db, roll_id, request.args.get('kind'), request.args.get('photo')))
+
+    @app.get('/api/rolls/<roll_id>/patch-lays')
+    @transaction_endpoint(store)
+    def patch_lays(db, roll_id):
+        get_roll(db, roll_id)
+        return jsonify(list_patch_lays(db, roll_id))
+
+    @app.post('/api/rolls/<roll_id>/patch-lays')
+    @transaction_endpoint(store, write=True)
+    def patch_lay_confirm(db, roll_id):
+        roll = get_roll(db, roll_id, editable=True)
+        data = mapping(request.get_json(), 'JSON request')
+        label = required_text(data.get('label'), 'Trial lay label', 100)
+        source = required_text(data.get('measurement_id'), 'Saved trial lay check', 40)
+        check = get_measurement(db, source, roll_id, 'splice-patch-check')
+        order = get_measurement(db, check['request'].get('measurement_id'), roll_id, 'splice-patch')
+        if not check['result'].get('confirmed'):
+            raise ClientError('The return photograph does not confirm every adopted strip yet.', 409)
+        if data.get('plan') and data['plan'] != check['result']['plan']:
+            raise ClientError('The adopted plan changed. Check the return photograph again.', 409)
+        plan = next(
+            (item for item in order['result']['plans'] if item['code'] == check['result']['plan']), None,
+        )
+        if plan is None:
+            raise ClientError('The saved patch order no longer holds the checked plan.', 409)
+        strips = check['result'].get('strips', [])
+        detail = {
+            'label': label,
+            'plan': check['result']['plan'],
+            'order_measurement_id': order['id'],
+            'check_measurement_id': check['id'],
+            'order_photo_id': order['photo_id'],
+            'return_photo_id': check['photo_id'],
+            'strips': [
+                {
+                    'label': strip['label'],
+                    'width_mm': strip['width_mm'],
+                    'length_mm': strip['length_mm'],
+                    'left_px': next(
+                        (item['left_px'] for item in plan['strips']
+                         if item['label'] == strip['label']), None,
+                    ),
+                    'right_px': next(
+                        (item['right_px'] for item in plan['strips']
+                         if item['label'] == strip['label']), None,
+                    ),
+                    'roll_span_mm': strip['expected_roll_span_mm'],
+                    'cross_span_mm': strip['expected_cross_span_mm'],
+                }
+                for strip in strips
+            ],
+            'area_mm2': plan['area_mm2'],
+            'coverage_pct': min(strip['coverage_pct'] for strip in strips),
+            'crop': check['result']['region'],
+            'return_rects': [strip['expected_rect'] for strip in strips],
+        }
+        return jsonify(record_patch_lay(db, roll, order, check, detail)), 201
+
+    @app.get('/api/rolls/<roll_id>/patch-lays/<lay_id>')
+    @transaction_endpoint(store)
+    def patch_lay_info(db, roll_id, lay_id):
+        get_roll(db, roll_id)
+        return jsonify(get_patch_lay(db, lay_id, roll_id))
+
+    @app.delete('/api/rolls/<roll_id>/patch-lays/<lay_id>')
+    @transaction_endpoint(store, write=True)
+    def patch_lay_delete(db, roll_id, lay_id):
+        get_roll(db, roll_id, editable=True)
+        delete_patch_lay(db, roll_id, lay_id, read_object())
+        return Response(status=204)
 
     @app.get('/api/rolls/<roll_id>/measurement/<entry_id>')
     @transaction_endpoint(store)

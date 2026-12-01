@@ -392,6 +392,11 @@ export function connectPanes(app) {
        <form id="proofForm">${fields([plain('label','Proof title','',{required:true,full:true}),longText('note','Inspection note')])}
        <details open><summary>Source photos</summary>${selectable(data.photos,'photos')}</details>
        <details open><summary>Saved readings</summary>${selectable(data.measurements,'measurements')}</details>
+       <details open><summary>Patch trial lays</summary>${selectable(
+         (data.patch_lays || []).map((lay) => ({
+           id: lay.id,
+           label: `${lay.label} · plan ${lay.plan} · ${lay.detail.strips.length} strip${lay.detail.strips.length === 1 ? '' : 's'}`,
+         })), 'patch_lays')}</details>
        <details><summary>Defects</summary>${selectable(data.defects,'defects')}</details>
        <details><summary>Cut tickets</summary>${selectable(data.tickets,'tickets')}</details>
        <div class="actions after"><button class="button primary" type="submit">Save paper proof</button></div>
@@ -409,7 +414,7 @@ export function connectPanes(app) {
     el('proofForm').onsubmit = act(async (event) => {
       const contents = new FormData(event.currentTarget);
       const body = {label:contents.get('label'),note:contents.get('note')};
-      for (const name of ['photos','measurements','defects','tickets']) body[name]=contents.getAll(name);
+      for (const name of ['photos','measurements','patch_lays','defects','tickets']) body[name]=contents.getAll(name);
       const made = await api(app.path('/proofs'),'POST',body);
       await app.refresh();
       await proofPreview(made.id);

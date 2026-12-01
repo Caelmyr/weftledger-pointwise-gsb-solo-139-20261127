@@ -111,6 +111,19 @@ CREATE TABLE IF NOT EXISTS proofs (
     created INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS proofs_by_roll ON proofs(roll_id, created);
+CREATE TABLE IF NOT EXISTS patch_lays (
+    id TEXT PRIMARY KEY,
+    roll_id TEXT NOT NULL REFERENCES rolls(id) ON DELETE CASCADE,
+    label TEXT NOT NULL,
+    plan TEXT NOT NULL,
+    order_measurement TEXT NOT NULL REFERENCES measurements(id) ON DELETE RESTRICT,
+    check_measurement TEXT NOT NULL REFERENCES measurements(id) ON DELETE RESTRICT,
+    photo_id TEXT NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+    detail TEXT NOT NULL,
+    created INTEGER NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS patch_lays_by_roll ON patch_lays(roll_id, created);
 """
 
 
@@ -388,6 +401,11 @@ def delete_measurement(db, roll_id, entry_id, request):
         (entry_id,),
     ).fetchone():
         raise ClientError('This measurement is used by a held or issued cut.', 409)
+    if db.execute(
+        'SELECT 1 FROM patch_lays WHERE order_measurement=? OR check_measurement=? LIMIT 1',
+        (entry_id, entry_id),
+    ).fetchone():
+        raise ClientError('This reading supports a confirmed trial lay. Remove that trial lay first.', 409)
     db.execute('DELETE FROM measurements WHERE id=?', (entry_id,))
     log_event(db, roll_id, entry_id, 'measurement-deleted', {'label': entry['label']})
 
@@ -446,3 +464,51 @@ def photo_dependencies(db, photo_id):
         'SELECT COUNT(*) FROM defects WHERE photo_id=?', (photo_id,)
     ).fetchone()[0]
     return {'proofs': proof_count, 'measurements': inspection_count, 'defects': defect_count}
+
+
+def get_patch_lay(db, lay_id, roll_id=None):
+    row = db.execute('SELECT * FROM patch_lays WHERE id=?', (lay_id,)).fetchone()
+    if row is None or (roll_id is not None and row['roll_id'] != roll_id):
+        raise ClientError('Could not find this confirmed trial lay.', 404)
+    return unpack_row(row, ('detail',))
+
+
+def list_patch_lays(db, roll_id):
+    rows = db.execute(
+        'SELECT * FROM patch_lays WHERE roll_id=? ORDER BY created DESC,id DESC LIMIT 100',
+        (roll_id,),
+    )
+    return [unpack_row(row, ('detail',)) for row in rows]
+
+
+def record_patch_lay(db, roll, order, check, detail):
+    lay_id = identifier()
+    created = now()
+    db.execute(
+        '''INSERT INTO patch_lays(id,roll_id,label,plan,order_measurement,check_measurement,
+                photo_id,detail,created)
+           VALUES(?,?,?,?,?,?,?,?,?)''',
+        (
+            lay_id, roll['id'], detail['label'], check['result']['plan'], order['id'],
+            check['id'], check['photo_id'], pack(detail), created,
+        ),
+    )
+    log_event(db, roll['id'], lay_id, 'patch-lay-confirmed', {
+        'label': detail['label'], 'plan': detail['plan'],
+        'order_measurement': order['id'], 'check_measurement': check['id'],
+        'return_photo': check['photo_id'],
+    })
+    return get_patch_lay(db, lay_id, roll['id'])
+
+
+def delete_patch_lay(db, roll_id, lay_id, request):
+    lay = get_patch_lay(db, lay_id, roll_id)
+    check_revision(lay, request)
+    if db.execute(
+        '''SELECT 1 FROM proofs p,json_each(p.snapshot,'$.patch_lays') item
+           WHERE json_extract(item.value,'$.id')=?''',
+        (lay_id,),
+    ).fetchone():
+        raise ClientError('This trial lay is kept in a saved paper proof.', 409)
+    db.execute('DELETE FROM patch_lays WHERE id=?', (lay_id,))
+    log_event(db, roll_id, lay_id, 'patch-lay-deleted', {'label': lay['label']})

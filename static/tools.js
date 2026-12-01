@@ -2,7 +2,7 @@ import {flag, number, plain, select} from './ui.js';
 
 export const groups = {
   'Measure': ['ruler', 'trace', 'density', 'width', 'profile', 'bow', 'skew'],
-  'Inspect': ['anomaly', 'splice', 'surface', 'lighting', 'shade', 'shade-groups', 'loupe', 'defect'],
+  'Inspect': ['anomaly', 'splice', 'splice-patch', 'splice-patch-check', 'surface', 'lighting', 'shade', 'shade-groups', 'loupe', 'defect'],
   'Compare': ['pattern', 'motif-match', 'registration', 'abrasion', 'shrink', 'rectify'],
 };
 
@@ -27,6 +27,10 @@ export const tools = {
     fields:[polarity('dark',['both']), number('area_px','Min. mark area (px²)',18,{min:1}), number('contrast','Min. contrast',.07,{min:.005,max:.7}), number('background_px','Background radius (px)',7,{min:1.5}), flag('include_fringe','Include cut-off marks',true)]},
   splice: {name:'Splice gap', draw:'region', hint:'Place the expected gap close to the middle of the box or enter its source Y.',
     fields:[number('target_px','Expected gap Y (px)',''), number('bands','Cross-roll columns',24,{min:4}), number('limit_mm','Max. gap (mm)',0,{min:0}), number('contrast','Gap contrast',.095,{min:.025})]},
+  'splice-patch': {name:'Splice patch order', draw:'region', hint:'Uses a saved splice reading. Pick the over-limit bands, then choose one stock strip plan that covers every band without crossing an unread band.',
+    fields:[number('limit_mm','Gap limit (mm)','',{min:0}), number('allowance_mm','Band allowance each side (mm)',10,{min:.5}), plain('widths_mm','Stock band widths (mm)','20,25,30,35,40,45,50,60')]},
+  'splice-patch-check': {name:'Patch trial lay check', draw:'patches', hint:'Open the return photograph. Drag a box over marked reflections first; each box is held as pending, never read as cloth or patch. The whole photo is then checked for the adopted bands.',
+    fields:[select('marker','Marker colour','lime',['lime','orange','magenta','cyan','yellow','pink']), number('marker_tolerance','Marker colour tolerance',.22,{min:.05,max:.6}), number('hole_mm','Largest marker break (mm)',2,{min:.1,max:40})]},
   surface: {name:'Surface fibres', draw:'region', hint:'Sample a raking-light photograph of the fabric face.',
     fields:[polarity('light'),number('min_radius','Min. radius (px)',1.4,{min:.8}),number('max_radius','Max. radius (px)',5,{min:.8}),number('tiles','Grid per side',6,{min:2})]},
   lighting: {name:'Reference-card lighting', draw:'region', hint:'Select a matte neutral card under the same illumination.',

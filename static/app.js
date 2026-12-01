@@ -39,6 +39,7 @@ function showShell() {
     [app.data.photos.length, 'Source photos'],
     [app.data.measurements.length, 'Measurements'],
     [app.data.defects.filter((item)=>item.state==='confirmed').length, 'Confirmed marks'],
+    [(app.data.patch_lays || []).length, 'Patch trial lays'],
     [app.data.tickets.filter((item)=>item.state==='issued').length, 'Issued cuts'],
   ];
   el('rollStats').innerHTML = entries.map(([amount,kind]) => `<div class="roll-stat"><b>${esc(amount)}</b><span>${esc(kind)}</span></div>`).join('');

@@ -63,6 +63,8 @@ export function connectLab(app) {
     if (keepPhoto) render();
   }
 
+  const patchKinds = ['splice-patch', 'splice-patch-check'];
+
   function mode() {
     const type = tools[input.kind].draw;
     if (type === 'bow') return input.capture === 'sample' ? 'region' : 'point';
@@ -88,7 +90,10 @@ export function connectLab(app) {
         shapes.push({type:'rect', rect:value, label:key.endsWith('reference') ? 'Reference' : 'Selection'});
     }
     for (const [index, patch] of input.patches.entries()) {
-      if ((patch.photo || 'first') === input.side) shapes.push({type:'rect', rect:patch.region, label:patch.label || `Swatch ${index + 1}`});
+      if ((patch.photo || 'first') === input.side) shapes.push({
+        type:'rect', rect:patch.region,
+        label:input.kind === 'splice-patch-check' ? `Reflection ${index + 1}` : (patch.label || `Swatch ${index + 1}`),
+      });
     }
     const points = input.points[input.side];
     shapes.push(...points.map((point, index) => ({type:'point', point, label:String(index + 1)})));
@@ -107,8 +112,15 @@ export function connectLab(app) {
 
   function status() {
     const type = tools[input.kind].draw;
+    if (input.kind === 'splice-patch') {
+      const readings = app.data?.measurements.filter((entry) =>
+        entry.kind === 'splice' && entry.photo_id === input.first) || [];
+      return readings.length ? 'Saved splice reading chosen' : 'Choose a saved splice reading';
+    }
     if (type === 'pairs') return `${input.pairs.length} matched pairs${input.pendingPair ? ' · choose the corresponding point on the second photo' : ''}`;
-    if (type === 'patches') return `${input.patches.length} swatches selected`;
+    if (type === 'patches') return input.kind === 'splice-patch-check'
+      ? `${input.patches.length} reflection ${input.patches.length === 1 ? 'box' : 'boxes'} held pending`
+      : `${input.patches.length} swatches selected`;
     if (type === 'points') return `${input.points.first.length} marked points${tools[input.kind].pair ? ' / ' + input.points.second.length + ' paired points' : ''}${input.ruler.length ? ' · ' + input.ruler.length + ' ruler segments' : ''}`;
     if (type === 'single') return input.point ? `Original ${input.point.map(fmt).join(', ')} px` : 'No point selected';
     const count = Object.keys(input.regions).length;
@@ -165,6 +177,37 @@ export function connectLab(app) {
         ${button('Second photo','side-second','quiet compact ' + (input.side === 'second' ? 'active' : ''))}
         </div>`;
     }
+    if (input.kind === 'splice-patch') {
+      const readings = app.data.measurements.filter((entry) =>
+        entry.kind === 'splice' && entry.photo_id === input.first);
+      main += fields([select('measurement_id', 'Saved splice reading',
+        input.values.measurement_id || readings[0]?.id || '',
+        readings.length ? readings.map((entry) => [entry.id, entry.label]) : [['','No splice reading on this photo']],
+        {full:true})]);
+      const chosen = readings.find((entry) => entry.id === input.values.measurement_id) || readings[0];
+      const widthList = input.values.widths_mm || '20,25,30,35,40,45,50,60';
+      if (chosen) {
+        const over = chosen.result.metrics?.['Over limit'];
+        main += `<p class="mini-hint">Saved reading: ${esc(chosen.label)} · ${show(widthList)} mm stock · ` +
+          `${over === null || over === undefined ? 'gap limit not set on the reading' : `${show(over)} band(s) over the stored limit`}</p>`;
+      }
+      main += fields([plain('label','Order label', input.values.label || 'Splice patch order', {full:true})]);
+    }
+    if (input.kind === 'splice-patch-check') {
+      const orders = app.data.measurements.filter((entry) => entry.kind === 'splice-patch');
+      main += fields([select('measurement_id', 'Adopted patch order',
+        input.values.measurement_id || orders[0]?.id || '',
+        orders.length ? orders.map((entry) => [entry.id, entry.label]) : [['','No saved patch order']],
+        {full:true})]);
+      const chosen = orders.find((entry) => entry.id === input.values.measurement_id) || orders[0];
+      if (chosen?.result?.plans?.length) {
+        const plans = chosen.result.plans;
+        main += fields([select('plan', 'Order plan to verify', input.values.plan || chosen.result.selected_plan || '',
+          plans.map((plan) => [plan.code,
+            `${plan.code} · ${plan.pieces} strip${plan.pieces === 1 ? '' : 's'} · ${fmt(plan.area_mm2)} mm²`]), {full:true})]);
+      }
+      main += fields([plain('label','Trial lay label', input.values.label || 'Trial lay', {full:true})]);
+    }
     if (input.kind === 'abrasion' || input.kind === 'bow') {
       const label = input.kind === 'abrasion' ? 'Untreated reference' : 'Thread endpoints';
       const capture = input.kind === 'abrasion' ? 'reference' : 'endpoints';
@@ -178,16 +221,20 @@ export function connectLab(app) {
 
   function formSettings(tool) {
     const options = [...(tool.fields || [])];
-    if (!['ruler','defect','loupe'].includes(input.kind)) {
-      options.push(plain('label','Inspection label','', {full:true}));
+    if (['ruler','defect','loupe', ...patchKinds].includes(input.kind)) {
+      return fields(options, input.values);
     }
+    options.push(plain('label','Inspection label','', {full:true}));
     return fields(options, input.values);
   }
 
   function renderForm() {
     const panel = el('toolForm');
     const tool = tools[input.kind];
-    const primary = input.kind === 'ruler' ? 'Save ruler' : input.kind === 'defect' ? 'Mark defect' : input.kind === 'loupe' ? 'Read pixel' : 'Run inspection';
+    const primary = input.kind === 'ruler' ? 'Save ruler' : input.kind === 'defect' ? 'Mark defect'
+      : input.kind === 'loupe' ? 'Read pixel'
+      : input.kind === 'splice-patch' ? 'Order bands'
+      : input.kind === 'splice-patch-check' ? 'Check trial lay' : 'Run inspection';
     const canSample = Boolean(app.demoPreset(input.kind));
     const disabled = input.first ? '' : 'disabled';
     panel.innerHTML = `<form id="inspectionForm">${optionLayout(tool)}${formSettings(tool)}
@@ -271,6 +318,12 @@ export function connectLab(app) {
     if (!form.reportValidity()) return null;
     input.values = collect(form);
     const data = {...input.values, ...input.extra, photo_id:input.first};
+    if (input.kind === 'splice-patch' && !data.measurement_id) throw new Error('Save a splice gap reading on this photo first.');
+    if (input.kind === 'splice-patch-check') {
+      if (!data.measurement_id) throw new Error('Choose the adopted patch order to check.');
+      if (input.patches.length) data.patches = input.patches.map((patch) => ({region:patch.region}));
+      return data;
+    }
     if (input.second && tools[input.kind].pair) data.other_id = input.second;
     if (input.regions['first-sample']) data.region = input.regions['first-sample'];
     if (input.regions['second-sample']) data.second_region = input.regions['second-sample'];
@@ -343,6 +396,39 @@ export function connectLab(app) {
       return `<details open><summary>Compared swatches</summary>${table(['Swatch','ΔE00','Read'], result.comparisons.map((item) =>
         [esc(item.label),show(item.delta_e),badge(item.verdict)]))}</details>`;
     }
+    if (input.kind === 'splice-patch' && result.plans?.length) {
+      const choices = result.plans.length > 1
+        ? `<p class="mini-hint">More than one actual size is available. Choose one here, then order bands again to adopt it.</p>
+          <div class="actions after">${result.plans.map((plan) =>
+            button(`${plan.code} · ${plan.pieces} strip${plan.pieces === 1 ? '' : 's'} · ${fmt(plan.area_mm2)} mm²`,
+              'pick-plan-' + plan.code, plan.code === result.selected_plan ? 'primary compact' : 'quiet compact')).join('')}</div>`
+        : '';
+      return `${choices}<details open><summary>Stock plans (each strip is one fixed-width run)</summary>${table(
+        ['Plan','Strips','Original covered','Strips and placement'],
+        result.plans.map((plan) => [
+          `${plan.code}${plan.tradeoff ? ' · fewer pieces, more cover' : ''}${plan.cheapest_cover && result.plans.length > 1 ? ' · least cover' : ''}`,
+          show(plan.pieces), `${fmt(plan.area_mm2)} mm²`,
+          plan.strips.map((strip) => `${esc(strip.label)} ${fmt(strip.width_mm)}×${fmt(strip.length_mm)} mm · ` +
+            `across ${fmt(strip.cross_span_mm[0])}–${fmt(strip.cross_span_mm[1])} · along ${fmt(strip.roll_span_mm[0])}–${fmt(strip.roll_span_mm[1])} mm`).join('<br>'),
+        ]))}</details>`;
+    }
+    if (input.kind === 'splice-patch-check') {
+      const strips = result.strips || [];
+      return `<details open><summary>Return photograph reading</summary>${table(
+        ['Strip','Expected','Marked across','Status'],
+        strips.map((strip) => [
+          esc(strip.label),
+          `${fmt(strip.length_mm)} × ${fmt(strip.width_mm)} mm`,
+          `${fmt(strip.coverage_pct)}%${strip.missing_runs.length ? ` · open ${strip.missing_runs.map((run) => `${fmt(run.from_mm)}–${fmt(run.to_mm)}`).join(', ')} mm` : ''}`,
+          badge(strip.status),
+        ]))}</details>
+        ${result.errors?.length ? `<details open><summary>Open faults by strip</summary>${table(
+          ['Strip','Fault','Where'], result.errors.map((item) => [esc(item.strip), esc(item.kind), esc(item.note)]))}</details>` : ''}
+        ${result.pending?.length ? `<details open><summary>Pending: marked reflections</summary>${table(
+          ['Strip','From','To','Note'], result.pending.map((item) => [
+            esc(item.strip), fmt(item.from_mm), fmt(item.to_mm), esc(item.note || 'Marked reflection'),
+          ]))}</details>` : ''}`;
+    }
     return '';
   }
 
@@ -353,7 +439,13 @@ export function connectLab(app) {
     const base = app.path(`/measurement/${id}`);
     const variable = mapKinds.includes(input.kind) || input.kind === 'registration'
       ? button('Open evidence view','extra-image','secondary compact') : '';
-    return variable + link('Figure PNG',base + '/figure.png') + link('CSV',base + '/export.csv')
+    const recorded = (app.data.patch_lays || []).some((lay) =>
+      lay.check_measurement === id && lay.plan === input.result?.plan);
+    const confirmLay = input.kind === 'splice-patch-check' && input.result?.confirmed && !recorded
+      ? button('Confirm trial lay','confirm-lay','primary compact') : '';
+    const notes = recorded
+      ? `<p class="mini-hint">A confirmed trial lay is recorded for this plan and return photo.</p>` : '';
+    return notes + confirmLay + variable + link('Figure PNG',base + '/figure.png') + link('CSV',base + '/export.csv')
       + (lookupKinds.includes(input.kind) ? button('Read a position','lookup') : '')
       + button('Delete saved','delete-measure','danger compact');
   }
@@ -376,6 +468,8 @@ export function connectLab(app) {
     renderChart(el('chartBox'), result);
     actions(panel, (kind) => {
       if (kind === 'save') return executeTool(true);
+      if (kind === 'confirm-lay') return confirmLay();
+      if (kind.startsWith('pick-plan-')) return pickPlan(kind.slice(10));
       if (kind === 'extra-image') return extraImage();
       if (kind === 'lookup') return lookupDialog();
       if (kind === 'delete-measure') return deleteDialog();
@@ -441,6 +535,33 @@ export function connectLab(app) {
       invalidate();
       await app.refresh(false);
       notice('Saved inspection deleted.');
+    });
+  }
+
+  async function pickPlan(code) {
+    input.extra.plan = code;
+    await executeTool(false);
+    notice(`Plan ${code} shown. Save inspection to keep this choice with its real sizes and placement.`);
+  }
+
+  function confirmLay() {
+    const result = input.result;
+    const entry = input.saved;
+    if (!entry) throw new Error('Save the trial lay check first.');
+    const panel = modal('Confirm trial lay', `<p class="mini-text">Plan ${esc(result.plan)} · ` +
+      `${result.strips.length} strip${result.strips.length === 1 ? '' : 's'} · ` +
+      `${esc(result.original_photo_label)} → ${esc(result.return_photo_label)}</p>
+      <form id="confirmLayForm">${fields([plain('label','Trial lay label', `${result.plan} trial lay`, {full:true})])}
+      <div class="actions after"><button class="button primary" type="submit">Record confirmed trial lay</button></div></form>`);
+    panel.querySelector('form').onsubmit = act(async (event) => {
+      event.preventDefault();
+      const data = collect(event.currentTarget);
+      await api(app.path('/patch-lays'), 'POST', {
+        label: data.label, measurement_id: entry.id, plan: result.plan,
+      });
+      panel.closest('dialog').close();
+      await app.refresh(false);
+      notice('Confirmed trial lay recorded with the original seam, adopted strips and return photo.');
     });
   }
 
